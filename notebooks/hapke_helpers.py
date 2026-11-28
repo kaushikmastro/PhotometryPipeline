@@ -73,7 +73,7 @@ fitting_cases = {
 
 ###########################  Multistart optimiser ##########################################
 
-def run_multistart(model, weights, bounds, geom=geom, obs=obs, n_starts=100, seed=42, key=None):
+def run_multistart(model, weights, bounds, geom=None, obs=None, n_starts=100, seed=42, key=None):
 
     geom = globals()['geom'] if geom is None else geom
     obs = globals()['obs'] if obs is None else obs
