@@ -48,6 +48,7 @@ import json
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -327,16 +328,27 @@ def main(argv=None) -> int:
 
     kv = json.dumps(meta).replace("'", "''")
     output.parent.mkdir(parents=True, exist_ok=True)
-    tmp_out = output.with_name(output.name + ".tmp")
     t0 = time.time()
-    con.execute(f"COPY ({sql}) TO '{tmp_out.as_posix()}' "
+    # DuckDB locks the file it writes; NFS/Lustre (/home, /scratch) can refuse the lock,
+    # so write to local temp first, then copy into place via a .tmp + rename.
+    local_dir = (args.stage_dir.resolve() if args.stage_dir is not None
+                 else Path(tempfile.mkdtemp(prefix="golden_build_")))
+    local_dir.mkdir(parents=True, exist_ok=True)
+    local_out = local_dir / output.name
+    local_out.unlink(missing_ok=True)
+    con.execute(f"COPY ({sql}) TO '{local_out.as_posix()}' "
                 f"(FORMAT PARQUET, KV_METADATA {{{METADATA_KEY}: '{kv}'}})")
+    s = con.execute(f"""SELECT COUNT(*), SUM(n_pixels), MIN(alpha_grid), MAX(alpha_grid)
+                        FROM read_parquet('{local_out.as_posix()}')""").fetchone()
+    tmp_out = output.with_name(output.name + ".tmp")
+    shutil.copyfile(local_out, tmp_out)
     if output.exists() and args.overwrite:
         output.unlink()
-    shutil.move(str(tmp_out), str(output))
+    tmp_out.replace(output)
+    local_out.unlink()
+    if args.stage_dir is None:
+        local_dir.rmdir()
 
-    s = con.execute(f"""SELECT COUNT(*), SUM(n_pixels), MIN(alpha_grid), MAX(alpha_grid)
-                        FROM read_parquet('{output.as_posix()}')""").fetchone()
     print(f"wrote {output}\n  images {len(used)}  bins {s[0]}  pixels {s[1]:,}  "
           f"alpha_grid {s[2]:g}-{s[3]:g}  ({time.time() - t0:.0f} s)\n  cuts: {meta['where']}",
           flush=True)
