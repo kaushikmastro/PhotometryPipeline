@@ -44,7 +44,150 @@ registered against it; renaming the directory for zero functional benefit would 
 fourth stale-path incident this month, not a second). Installed Python package
 (`setup.cfg`): `vesta_photometry_pipeline`. All three refer to the same codebase.
 
-## Committed Case 1 Result (preliminary DSK, illuminated regime — FULL DATA)
+## CRITICAL: pixel-geometry bugs (Oct 2026)
+
+Two independent bugs in `src/photometry_etl/etl/geometry_engine.py`. Pre-fix state is
+tagged `pre-mirror-fix` (`295b834`). **The first fix (`a94b0cb`, PR #16) assumed the mirror
+was universal and was WRONG for HAMO/LAMO; branch `fix/orientation-per-phase` replaces it
+with an explicit per-phase orientation plus a per-image check.**
+
+**1. X-mirror — phase-dependent, root cause OPEN.** The pre-fix `compute_pixel_rays`
+interpolated the four `getfov()` corners assuming c0 = (row 0, col 0); for DAWN_FC2 getfov
+returns c0=(+X,+Y), c1=(−X,+Y), c2=(−X,−Y), c3=(+X,−Y), so column 0 looked toward +X
+(`dawn_fc_v02.ti` puts sample 0 at −X). Whether that is wrong depends on the image:
+- **Survey: mirrored by the old code.** DSK pilot on FC21B0006203…F1B regenerated with
+  column 0 → −X: corr(iof, LS) **+0.451** as-is vs −0.263 for the old product; all 7
+  Survey images in the ellipsoid raw-vs-SPICE test agree (limb frames decisively, lit-mask
+  IoU 0.88–0.97 vs ≤ 0.62).
+- **HAMO / LAMO: the old code was right.** DSK pilots: HAMO FC21B0009251 old +0.368 vs
+  new +0.068; LAMO FC21B3021977 old +0.507 vs new −0.401. Ellipsoid test: HAMO 3/3 and
+  LAMO 4/5 favour the old column direction (ellipsoid is weak for close-ups; the DSK
+  pilots are the evidence). Rows are correct everywhere (y-flip IoU ≤ 0.02).
+- **Why the phases differ is unknown.** PDS labels (CALLIOPE 3.01,
+  `SAMPLE_DISPLAY_DIRECTION="RIGHT"`, `LINE_DISPLAY_DIRECTION="UP"`), file layout, reader
+  path (`.IMG` via `PDS3Image.open` everywhere) and code (no array flips anywhere) are
+  identical; a mirror cannot come from attitude. Where the switch happens (date, phase,
+  product) is being mapped with more DSK pilots.
+- `CORRECT` labels in `outputs/diagnostics/xmirror_classification.csv` for HAMO/LAMO were
+  **right**, not classifier misses; its `MIRRORED` labels outside Survey need re-checking.
+
+**2. Exposure time (`_extract_observation_et`) — universal, fixed.** pvl parses
+`EXPOSURE_DURATION = 10.000 <millisecond>` as `Quantity(value=10.0, units='millisecond')`;
+`float()` gave `10.0`, used as seconds, so mid-exposure ET was 0.5 × exposure_ms seconds
+late (4.0–10.0 s on the 15 test images). Measured shift of a fixed surface point
+(job 26689818): **Survey 0.9–3.6 px, HAMO 6.6–7.4 px, LAMO 34–49 px**.
+`exposure_duration_seconds()` reads the unit and rejects unitless values.
+
+**Fix (branch `fix/orientation-per-phase`).** `SAMPLE_AXIS_BY_PHASE` in `geometry_engine.py`:
+Survey `col0_minus_x`, HAMO and LAMO `col0_plus_x`; any other phase (RC, approach, cruise,
+unknown path) raises before any SPICE work. Rays come from the IK pinhole model with that
+axis; the grid is checked against `getfov` corners by sign. After geometry, every image
+gets `orientation_check()` (corr(iof, LS) and lit-mask IoU, as-is vs x-flipped); the
+scores and verdict go into the parquet metadata (`vesta_geometry_orientation`), a
+`<image_id>_orientation.json` sidecar, and `orientation_manifest.csv` at the end of
+`run_geometry.py`. Status PASS / FAILED (x-flipped wins) / FLAGGED (undetermined);
+**downstream builds use PASS images only.**
+
+| quantity | convention |
+|---|---|
+| array row / column | PDS line / sample, exactly as `PDS3Image.open` returns the image |
+| camera x | `s · (col − CCD_CENTER[0]) · IFOV[0]`, s = +1 Survey (col 0 → −X), −1 HAMO/LAMO (col 0 → +X) |
+| camera y | `(CCD_CENTER[1] − row) · IFOV[1]` — row 0 is +Y, all phases |
+| boresight | +Z; ray = normalize(x, y, 1); distortion not modelled |
+| `getfov` corners | (+X,+Y), (−X,+Y), (−X,−Y), (+X,−Y) — matched by sign, never by order |
+| ET | SCLK start + 0.5 × EXPOSURE_DURATION converted to seconds |
+
+**INVALIDATED (regenerate before any use):**
+- Mirror: every **Survey** geometry product (`geometry/gaskell_dsk256_110825/survey`,
+  `geometry/gaskell_256/survey`, `geometry/dsk256/survey`, `geometry/ellipsoid/survey`,
+  `04_geometry_tables_fast/survey`) and everything built from them — Survey silver
+  (`silver/dsk256/*`, `DR_survey_*`), Survey golden cubes, the committed Case 1 / Config B
+  fits, all CV_trend/CV_other decompositions, albedo heterogeneity and spatial maps.
+- ET (all phases, smaller): every geometry product of every phase is ET-shifted; HAMO is
+  a few pixels, LAMO tens of pixels — HAMO/LAMO products, the QGIS photometric
+  corrections and the approach golden layer need regenerating for ET, not for the mirror.
+- RC and approach orientation is unknown until piloted; the approach golden builder now
+  raises instead of guessing.
+
+**RETRACTED claims** (wrong independently of the geometry bug):
+- *r = 0.81 between CV_other and within-bin I/F spread* — from
+  `diag_albedo_heterogeneity.py` Step 3, job 25757092 (2026-06-01). It is
+  corr(std/mean, (max−min)/mean) of observed I/F over 990 bins: no model and no CV_other
+  are involved, and both axes share the 1/mean factor (absolute corr(std, max−min) =
+  +0.33). The corrected per-bin |r_other| vs IQR is ≈ 0 absolute and +0.13…+0.23
+  relative. See `scripts/diagnostics/residual_decomposition.py`.
+- *"5× resampling: only 22% of the expected noise reduction"* — from
+  `diag_sampling_noise.py` "Test A", job 25752165 (2026-05-31). It compared the 47,271-pixel
+  `survey_7x7_geometry.parquet` with the 33.5M-pixel 5% sample (386×, not 5×), with different
+  data and fitted parameters on each side, and assumed CV_other is pure bin-mean sampling
+  noise (measured std/√n: 3.5% and 0.35%).
+- *CV_RMSE 9.22% = CV_trend 5.1% ⊕ CV_other 7.7%* — appears in no job output, notebook or
+  history; first seen in this file at commit `9d113ac` (2026-08-03). Untraceable.
+
+**Regeneration plan.** Survey first: grind `gaskell_dsk256_110825_v2/survey/` on /scratch
+with the per-phase code (tagged with the commit), keep only PASS images, rebuild silver
+`DR_survey_gaskell_dsk256_110825_v2.parquet` and the i,e<50 golden cube, then refit Case 1.
+HAMO/LAMO only after their ET-shifted products are judged worth regrinding. Never overwrite
+the old products; keep the `pre-mirror-fix` tag for comparison.
+
+**Validation rule for any new or regenerated geometry:** use only images whose
+`orientation_check` status is PASS (corr(iof, LS) as-is beats x-flipped by ≥ 0.05 without
+losing lit-mask IoU). `pytest --run-slow tests/test_geometry_engine.py -k orientation_controls`
+pins the three controls (Survey on the v2 product, HAMO/LAMO on the v1 products; roots
+overridable with `GEOMETRY_V2_ROOT` / `GEOMETRY_V1_ROOT`).
+
+## CRITICAL: Hapke macroscopic-roughness bug (Oct 2026)
+
+**`HapkeModel` with `enable_roughness=True` did not implement Hapke (2012) ch. 12
+(eqs. 12.45-12.55, identical to Hapke 1984) before branch `fix/hapke-roughness`.**
+Roughness *brightened* the surface instead of darkening it. Five deviations in
+`src/photometry/models/hapke.py::_reflectance_numpy`:
+
+1. The effective cosines omitted their shared denominators `2 - E1(e) - (psi/pi)E1(i)`
+   (i <= e) and `2 - E1(i) - (psi/pi)E1(e)` (e < i).
+2. They omitted `cos(psi)` on `E2(e)` in mu0e (i <= e) and on `E2(i)` in mue (e < i).
+3. Two E2 arguments were swapped: mue (i <= e) used `E2(i) - s2*E2(i)` instead of
+   `E2(e) - s2*E2(i)`; mu0e (e < i) used `E2(e) - s2*E2(e)` instead of `E2(i) - s2*E2(e)`.
+4. The shadowing function was `(mue/mu)(mu0/mu0e)*chi/[1 - f*E1 - (1-f)*E1]` instead of
+   `S = (mue/eta(e))(mu0/eta(i))*chi/[1 - f + f*chi*mu0/eta(i)]` (`mu/eta(e)` for e < i),
+   with eta from eq. 12.48 never computed. This was the dominant error.
+5. mu0e, mue were never used: `mu0/(mu0+mu)` and `H(mu0)H(mu)` must be evaluated at the
+   effective cosines (eq. 12.55).
+Correct throughout: theta_bar and psi in radians, `cos psi = (cos alpha - cos i cos e)/
+(sin i sin e)`, E1/E2 cot forms (written as 1/tan), `f(psi) = exp(-2 tan(psi/2))`, branch
+`i <= e`, S multiplying the result.
+
+**Evidence** (audit 2026-10-25; w=0.5, g=-0.3, B0=1.03, h=0.04). I/F relative to
+theta_bar=0 at theta_bar = 10/20/30 deg: (i,e,alpha) = (60,30,60) old 1.067/1.327/1.568,
+correct 0.993/0.935/0.840; (60,60,90) old 1.076/0.983/0.834, correct 0.984/0.767/0.537.
+Over 4212 (i, e, psi) geometries the old code brightened 54-63% of them, was off by up to
+x8000 at grazing geometry, and broke reciprocity (I/F/mu0 symmetric under i <-> e) by up
+to x25. The corrected code agrees with two independent implementations of the equations
+(a scalar reference and a vectorised one) to < 1e-7 and is reciprocal to 1e-15.
+History: a May 2026 session "fixed" this block *towards* the simplified form (removing
+cos psi and the denominators, replacing S), and `tests/test_hapke_physics.py`'s reference
+encoded the same form, so the error was invisible to the suite.
+
+**INVALIDATED (in addition to the geometry list above):** every fit with free or fixed
+theta_bar before the fix -- the committed Case 1 (w=0.46993, g=-0.33688, theta_bar=8.2662,
+fRMS 10.902%), Config B, the superseded 1% fit, Case 2/3, every theta_bar quoted anywhere,
+and the w, g fitted alongside them (roughness was degenerate with w/g in the wrong
+direction). Smooth Hapke (enable_roughness=False) and the baseline models are unaffected.
+**Geometry products are unaffected** (this bug is in the photometric model, not the ETL).
+
+**Lesson.** Physics tests must be independent of the code they test: a reference written by
+transcribing the implementation proves nothing. Every reflectance model now also has
+implementation-independent invariant tests (`tests/test_reflectance_invariants.py`:
+reciprocity, theta_bar -> 0 smooth limit) and the roughness has pinned values from an
+independent Hapke 2012 implementation plus darkening/branch-continuity checks
+(`tests/test_hapke_roughness.py`). Note Hapke's own S can exceed 1 (up to ~1.07 at large e,
+alpha) and rough I/F can exceed smooth near alpha = 0 at grazing i = e -- neither is a bug.
+
+## Committed Case 1 Result (preliminary DSK, illuminated regime — FULL DATA) — PRE-FIX, INVALIDATED
+
+**Computed on x-mirrored, ET-shifted geometry AND with the incorrect Hapke roughness (see
+both CRITICAL sections above). Kept for comparison only; do not quote until refit on
+regenerated geometry with the corrected model.**
 
 | parameter | value | source |
 |---|---|---|
@@ -57,7 +200,8 @@ fourth stale-path incident this month, not a second). Installed Python package
 | H-function | Hapke-2002 (default, `isotropic_h=False`) | `run_prelim_physfilter.py` |
 | B0, h | 1.03, 0.04 | fixed |
 
-**These are the paper numbers. Do not change without explicit re-fitting.**
+~~**These are the paper numbers. Do not change without explicit re-fitting.**~~
+Pre-fix values; they will be replaced by the refit on regenerated geometry.
 
 ### Superseded 1% Sample Result (archived, do not use downstream)
 
@@ -96,14 +240,14 @@ a systematic budget when one is built — do not act on this without being asked
 
 ## Validated Shadow Filter: iof > 0.01
 
-The `iof > 0.01` pre-filter applied in `extract_resolved_sample_hapke_dsk256.py` is a **validated shadow exclusion filter**, not a brightness selection bias. Evidence:
+The `iof > 0.01` pre-filter (Config A of `scripts/utils/run_prelim_physfilter.py`; originally the 1% sampler `extract_resolved_sample_hapke_dsk256.py`, deleted Dec 2026 (`chore/retire-old-scripts`); recover from git history) is a **validated shadow exclusion filter**, not a brightness selection bias. Evidence:
 
 - **Physical floor**: darkest known Vesta terrain (albedo ~7%) at i=50° gives iof_min ≈ 0.045, which is 4.5× above the 0.01 cut. No illuminated Vesta surface in the i<50° domain can have iof < 0.01.
 - **Distribution gap**: within i<50°, e<50°, 18.62% of pixels have iof<0.01; of those, 14.2% are deep shadow (iof<0.001), 4.4% cast/partial shadow. No continuous population exists between iof=0.01 and the physical minimum.
 - **Mean iof of dark pixels**: 0.00076 — consistent with shadow, not dark albedo.
 - **Incidence distribution of dark pixels**: mean 55.5° but mean of dark pixels IN the fit domain (i<50°,e<50°) = 37.3° — these are topographic cast shadows inside moderate-incidence bins, not high-incidence penumbra.
 
-**Correct framing**: "Case 1 achieves 10.902% fRMS on the illuminated Survey F1B regime (iof>0.01, i<50°, e<50°, 950 bins). Including shadow-contaminated bins inflates fRMS to ~25% without changing fitted parameters' physical validity."
+**Correct framing** (pre-fix numbers — see CRITICAL section): "Case 1 achieves 10.902% fRMS on the illuminated Survey F1B regime (iof>0.01, i<50°, e<50°, 950 bins). Including shadow-contaminated bins inflates fRMS to ~25% without changing fitted parameters' physical validity."
 
 Without the shadow filter (full data): fRMS=24.975%, theta_bar=3.592°, w=0.3806 (from `prelim_physfilter_25799987.out`, Config B, 949 bins).
 
@@ -113,39 +257,40 @@ Without the shadow filter (full data): fRMS=24.975%, theta_bar=3.592°, w=0.3806
 |---|---|---|---|
 | `binned_prelim_iof001.parquet` | 950 bins | >0.01 | **headline fit input**; full 682M pixels, iof>0.01 (Config A) |
 | `binned_prelim_physfilter.parquet` | 949 bins | none | Config B (no iof cut), reference only, 24.975% |
-| `combined_rc_survey_sample_corrected_dsk256.parquet` | 6.7M (Survey) | >0.01 | 1% sample — archived, superseded by full-data fit |
+| `combined_rc_survey_sample_corrected_dsk256.parquet` | 6.7M (Survey) | >0.01 | 1% sample — archived, superseded by full-data fit; builder and its readers deleted Dec 2026 (`chore/retire-old-scripts`); recover from git history |
 | `survey_5pct.parquet` | 33.5M | >0.01 | residual decomposition input |
 | `binned_prelim_1pct.parquet` | 934 bins | none | 1% sample, no iof cut, 26.442% — archived |
 | `binned_survey_110825.parquet` | 944 bins | none | 110825 DSK full data, 30.979% |
 
 ## Residual Decomposition
 
-All four diagnostic scripts use the **full-data committed parameters and Hapke-2002 H-function**:
-- `diag_decomp_testB.py` — orthogonal CV decomposition (CV_trend, CV_other)
+The diagnostic scripts use the **full-data committed parameters and Hapke-2002 H-function**:
+- ~~`diag_decomp_testB.py`~~ — orthogonal CV decomposition (CV_trend, CV_other); deleted Dec 2026 (`chore/retire-old-scripts`); recover from git history. Its method lives on in `scripts/diagnostics/residual_decomposition.py` and `Weighting.derive_systematic_floor`.
 - `diag_albedo_heterogeneity.py` — N/S albedo signal (survey_5pct.parquet)
 - `diag_albedo_geometry.py` — surface-locked vs geometry artifact test
-- `diag_resolution_diskfn.py` — 18m vs 7x7 disk-function comparison
+- ~~`diag_resolution_diskfn.py`~~ — 18m vs 7x7 disk-function comparison; deleted Dec 2026 (`chore/retire-old-scripts`); recover from git history
 
 **Last confirmed run** (job 25799983, theta_bar=5.496 — STALE, superseded):  
-CV_trend=5.13%, CV_other=8.31%, albedo r=0.810.
+CV_trend=5.13%, CV_other=8.31%, ~~albedo r=0.810~~ (r=0.81 RETRACTED — see CRITICAL
+section; all decomposition numbers are pre-fix).
 
 **Pending re-run** with full-data params (job 25801546, theta_bar=8.2662):  
 `submit_decomp_fulldata.sh` submitted. Will update values once complete.
 
 ## Completed Results
 
-- Job 25799987: full-data Case 1 fit — **headline result confirmed**. Config A fRMS=10.902%, theta_bar=8.2662°. Config B fRMS=24.975%.
+- Job 25799987: full-data Case 1 fit — headline result (PRE-FIX, invalidated by the pixel-geometry bugs). Config A fRMS=10.902%, theta_bar=8.2662°. Config B fRMS=24.975%.
 - Job 25799983: decomposition at theta_bar=5.496 — **superseded** by job 25801546.
 
 ## Key Scripts
 
 | script | purpose |
 |---|---|
-| `scripts/run_baseline_fit.py` | headline Case 1/2/3 fit; reads combined parquet |
-| `scripts/run_prelim_physfilter.py` | full-data both-filter fit; outputs binned_prelim_iof001.parquet |
-| `scripts/submit_prelim_physfilter.sh` | SLURM for above |
-| `scripts/submit_decomp_fulldata.sh` | SLURM for decomposition at full-data params (job 25801546) |
-| `scripts/run_controlled_comparison.py` | 1% controlled prelim vs 110825 comparison |
+| `scripts/utils/run_baseline_fit.py` | original Case 1/2/3 fitter (`run_case`, `build_survey_loie`); reads the archived 1% combined parquet. Several scripts still import it from its pre-Aug-6 path `scripts/run_baseline_fit.py`, which no longer exists; `residual_decomposition.py` uses the right path |
+| `scripts/utils/run_prelim_physfilter.py` | full-data both-filter fit; outputs binned_prelim_iof001.parquet |
+| `scripts/submit/submit_prelim_physfilter.sh` | SLURM for above |
+| `scripts/submit/submit_decomp_fulldata.sh` | SLURM for decomposition at full-data params (job 25801546; now runs only the two albedo diagnostics) |
+| `scripts/utils/run_controlled_comparison.py` | 1% controlled prelim vs 110825 comparison |
 
 ## H-function Note
 
@@ -511,7 +656,7 @@ KNOWN GAP (Aug 7 2026): data/dtm/DTM_VESTA_93M.TIF is 0 bytes (broken/empty
 Production fit source: 04_geometry_tables_fast/survey/
   F1B only, 845 contributing images, f_solar=892
   Committed parameters: w=0.4656, g=-0.3325, θ̄=8.38°
-  CV-RMSE=9.223% = √(5.125²+7.669²) exactly
+  ~~CV-RMSE=9.223% = √(5.125²+7.669²) exactly~~ RETRACTED — untraceable (CRITICAL section)
   Reduced chi-square=1.31 (floor-weighted, floor=CV_other·mean_iof)
 
   **`04_geometry_tables_fast/` no longer exists under that name (confirmed via `find`,
@@ -542,7 +687,7 @@ Production fit source: 04_geometry_tables_fast/survey/
   Note also this parameter set (w=0.4656, g=-0.3325, θ̄=8.38°) is not the committed
   Case 1 fit (w=0.46993, g=-0.33688, θ̄=8.2662° -- see "Committed Case 1 Result" up
   top), which may be part of the gap. A direct re-implementation of
-  `diag_decomp_testB.py`'s own method (fixed 10°-wide incidence bins, r=pred-obs),
+  `diag_decomp_testB.py`'s own method (script since deleted, Dec 2026; fixed 10°-wide incidence bins, r=pred-obs),
   run on the same Survey lt50 dataset (906 bins, phase<80, `survey_7x7_geometry.
   parquet`) but WITH the committed Case 1 parameters, gives **CV_other=8.44%**, not
   7.669%. Which script/run/parameter-set actually produced 7.669% is unknown --
@@ -676,7 +821,7 @@ Items noted but not acted on. Do not act on either without being asked.
    Previously noted in `dddafa6`.
 
 3. **Decomposition-script proliferation has no provenance trail** — found while chasing
-   the CV_other=7.669% figure above: `diag_decomp_testB.py`, `diag_aliasing.py`,
+   the CV_other=7.669% figure above: `diag_decomp_testB.py` (deleted Dec 2026), `diag_aliasing.py`,
    `diag_sampling_noise.py`, and `diag_rc_consistency.py` all compute some variant of the
    CV_trend/CV_other decomposition, none stamp their output with enough information
    (script name, git commit, dataset path, parameter set) to trace a number quoted

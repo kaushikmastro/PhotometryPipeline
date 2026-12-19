@@ -26,20 +26,12 @@ echo "Source: job 25799987, Config A, 682M pixels, iof>0.01, 950 bins"
 echo "Start: $(date)"
 
 echo ""
-echo "--- diag_decomp_testB.py ---"
-python scripts/diagnostics/diag_decomp_testB.py
-
-echo ""
 echo "--- diag_albedo_heterogeneity.py ---"
 python scripts/diagnostics/diag_albedo_heterogeneity.py
 
 echo ""
 echo "--- diag_albedo_geometry.py ---"
 python scripts/diagnostics/diag_albedo_geometry.py
-
-echo ""
-echo "--- diag_resolution_diskfn.py ---"
-python scripts/diagnostics/diag_resolution_diskfn.py
 
 echo ""
 echo "Done: $(date)"

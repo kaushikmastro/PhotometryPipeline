@@ -1,4 +1,11 @@
-"""X-mirror deterministic classification (replaces the noisy correlation-based
+"""NOTE (Oct 2026): the pre-fix x-mirror is phase-dependent (see .claude/CLAUDE.md
+"CRITICAL: pixel-geometry bugs"): Survey products are mirrored, HAMO/LAMO products were
+oriented correctly in the DSK pilots. CORRECT labels for HAMO/LAMO in
+outputs/diagnostics/xmirror_classification.csv were right; MIRRORED labels outside Survey
+need re-checking. New grinds carry their own per-image verdict (orientation_check in
+geometry_engine.py, orientation_manifest.csv), which supersedes this classifier.
+
+X-mirror deterministic classification (replaces the noisy correlation-based
 detection from the prior, closed investigation session).
 
 For each sampled image, loads its per-pixel geometry parquet
