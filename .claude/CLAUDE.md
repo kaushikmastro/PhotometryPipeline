@@ -192,7 +192,7 @@ a systematic budget when one is built — do not act on this without being asked
 
 ## Validated Shadow Filter: iof > 0.01
 
-The `iof > 0.01` pre-filter applied in `extract_resolved_sample_hapke_dsk256.py` is a **validated shadow exclusion filter**, not a brightness selection bias. Evidence:
+The `iof > 0.01` pre-filter (Config A of `scripts/utils/run_prelim_physfilter.py`; originally the 1% sampler `extract_resolved_sample_hapke_dsk256.py`, deleted Dec 2026 (`chore/retire-old-scripts`); recover from git history) is a **validated shadow exclusion filter**, not a brightness selection bias. Evidence:
 
 - **Physical floor**: darkest known Vesta terrain (albedo ~7%) at i=50° gives iof_min ≈ 0.045, which is 4.5× above the 0.01 cut. No illuminated Vesta surface in the i<50° domain can have iof < 0.01.
 - **Distribution gap**: within i<50°, e<50°, 18.62% of pixels have iof<0.01; of those, 14.2% are deep shadow (iof<0.001), 4.4% cast/partial shadow. No continuous population exists between iof=0.01 and the physical minimum.
@@ -209,18 +209,18 @@ Without the shadow filter (full data): fRMS=24.975%, theta_bar=3.592°, w=0.3806
 |---|---|---|---|
 | `binned_prelim_iof001.parquet` | 950 bins | >0.01 | **headline fit input**; full 682M pixels, iof>0.01 (Config A) |
 | `binned_prelim_physfilter.parquet` | 949 bins | none | Config B (no iof cut), reference only, 24.975% |
-| `combined_rc_survey_sample_corrected_dsk256.parquet` | 6.7M (Survey) | >0.01 | 1% sample — archived, superseded by full-data fit |
+| `combined_rc_survey_sample_corrected_dsk256.parquet` | 6.7M (Survey) | >0.01 | 1% sample — archived, superseded by full-data fit; builder and its readers deleted Dec 2026 (`chore/retire-old-scripts`); recover from git history |
 | `survey_5pct.parquet` | 33.5M | >0.01 | residual decomposition input |
 | `binned_prelim_1pct.parquet` | 934 bins | none | 1% sample, no iof cut, 26.442% — archived |
 | `binned_survey_110825.parquet` | 944 bins | none | 110825 DSK full data, 30.979% |
 
 ## Residual Decomposition
 
-All four diagnostic scripts use the **full-data committed parameters and Hapke-2002 H-function**:
-- `diag_decomp_testB.py` — orthogonal CV decomposition (CV_trend, CV_other)
+The diagnostic scripts use the **full-data committed parameters and Hapke-2002 H-function**:
+- ~~`diag_decomp_testB.py`~~ — orthogonal CV decomposition (CV_trend, CV_other); deleted Dec 2026 (`chore/retire-old-scripts`); recover from git history. Its method lives on in `scripts/diagnostics/residual_decomposition.py` and `Weighting.derive_systematic_floor`.
 - `diag_albedo_heterogeneity.py` — N/S albedo signal (survey_5pct.parquet)
 - `diag_albedo_geometry.py` — surface-locked vs geometry artifact test
-- `diag_resolution_diskfn.py` — 18m vs 7x7 disk-function comparison
+- ~~`diag_resolution_diskfn.py`~~ — 18m vs 7x7 disk-function comparison; deleted Dec 2026 (`chore/retire-old-scripts`); recover from git history
 
 **Last confirmed run** (job 25799983, theta_bar=5.496 — STALE, superseded):  
 CV_trend=5.13%, CV_other=8.31%, ~~albedo r=0.810~~ (r=0.81 RETRACTED — see CRITICAL
@@ -238,11 +238,11 @@ section; all decomposition numbers are pre-fix).
 
 | script | purpose |
 |---|---|
-| `scripts/run_baseline_fit.py` | headline Case 1/2/3 fit; reads combined parquet |
-| `scripts/run_prelim_physfilter.py` | full-data both-filter fit; outputs binned_prelim_iof001.parquet |
-| `scripts/submit_prelim_physfilter.sh` | SLURM for above |
-| `scripts/submit_decomp_fulldata.sh` | SLURM for decomposition at full-data params (job 25801546) |
-| `scripts/run_controlled_comparison.py` | 1% controlled prelim vs 110825 comparison |
+| `scripts/utils/run_baseline_fit.py` | original Case 1/2/3 fitter (`run_case`, `build_survey_loie`); reads the archived 1% combined parquet. Several scripts still import it from its pre-Aug-6 path `scripts/run_baseline_fit.py`, which no longer exists; `residual_decomposition.py` uses the right path |
+| `scripts/utils/run_prelim_physfilter.py` | full-data both-filter fit; outputs binned_prelim_iof001.parquet |
+| `scripts/submit/submit_prelim_physfilter.sh` | SLURM for above |
+| `scripts/submit/submit_decomp_fulldata.sh` | SLURM for decomposition at full-data params (job 25801546; now runs only the two albedo diagnostics) |
+| `scripts/utils/run_controlled_comparison.py` | 1% controlled prelim vs 110825 comparison |
 
 ## H-function Note
 
@@ -639,7 +639,7 @@ Production fit source: 04_geometry_tables_fast/survey/
   Note also this parameter set (w=0.4656, g=-0.3325, θ̄=8.38°) is not the committed
   Case 1 fit (w=0.46993, g=-0.33688, θ̄=8.2662° -- see "Committed Case 1 Result" up
   top), which may be part of the gap. A direct re-implementation of
-  `diag_decomp_testB.py`'s own method (fixed 10°-wide incidence bins, r=pred-obs),
+  `diag_decomp_testB.py`'s own method (script since deleted, Dec 2026; fixed 10°-wide incidence bins, r=pred-obs),
   run on the same Survey lt50 dataset (906 bins, phase<80, `survey_7x7_geometry.
   parquet`) but WITH the committed Case 1 parameters, gives **CV_other=8.44%**, not
   7.669%. Which script/run/parameter-set actually produced 7.669% is unknown --
@@ -773,7 +773,7 @@ Items noted but not acted on. Do not act on either without being asked.
    Previously noted in `dddafa6`.
 
 3. **Decomposition-script proliferation has no provenance trail** — found while chasing
-   the CV_other=7.669% figure above: `diag_decomp_testB.py`, `diag_aliasing.py`,
+   the CV_other=7.669% figure above: `diag_decomp_testB.py` (deleted Dec 2026), `diag_aliasing.py`,
    `diag_sampling_noise.py`, and `diag_rc_consistency.py` all compute some variant of the
    CV_trend/CV_other decomposition, none stamp their output with enough information
    (script name, git commit, dataset path, parameter set) to trace a number quoted
