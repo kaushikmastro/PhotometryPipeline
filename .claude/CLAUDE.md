@@ -251,6 +251,63 @@ The `iof > 0.01` pre-filter (Config A of `scripts/utils/run_prelim_physfilter.py
 
 Without the shadow filter (full data): fRMS=24.975%, theta_bar=3.592°, w=0.3806 (from `prelim_physfilter_25799987.out`, Config B, 949 bins).
 
+## Dark-pixel cut sensitivity (Dec 2026)
+
+**Question:** does the dark-pixel cut applied before binning bias the Hapke Case 1 fit?
+Branch `analysis/dark-cut-sensitivity`; fit code `scripts/diagnostics/dark_cut_sensitivity.py`
+(fits at commit `a8f57f8`, SLURM job 27060783); cubes built with
+`scripts/extract/build_golden_from_geometry.py` at `2f4f643` (job 27060756), v2 Survey
+geometry (`geometry/gaskell_dsk256_110825_v2/survey`), all 1,094 orientation-PASS images
+(`orientation_recheck_1eda8de.csv`), corrected Hapke roughness (sanity: I/F(θ̄=30)/I/F(0) at
+(60,30,60) = 0.8399).
+
+| variant | cut | builder flags |
+|---|---|---|
+| A | iof > 0.0156·cos(i) (silver default) | `--min-iof-cos 0.0156` |
+| B | none | `--min-iof-cos 0` |
+| C | flat iof ≥ 0.01 | `--min-iof-cos 0 --li-cut-iof 0.01 --li-cut-min-incidence 0` |
+| D | flat iof ≥ 0.02 (Li et al. 2013, sec. 4, used a flat I/F < 0.02 cut) | `--min-iof-cos 0 --li-cut-iof 0.02 --li-cut-min-incidence 0` |
+
+Cubes: `data/golden/survey_binned_gaskell_dsk256_110825_i{50,80}_e{50,80}_v2_cut{A,B,C,D}.parquet`
+(build provenance in each file's `golden_build` parquet metadata).
+
+Fit: Case 1 (B0=1.03, h=0.04 fixed), bounds w 0.3–0.7, g −0.5–0, θ̄ 0–45°, 100 multistarts,
+seed 42; statistical fit → `floor = Weighting.derive_systematic_floor(resid,
+group_by=mean_incidence, n_bins=10)` → refit with `W_stat.with_systematic_floor(floor)`.
+Values below are the floor-weighted refit; ±1σ from `LeastSquaresFitter` (covariance scaled
+by χ²ν). Slopes are d(obs/model)/d(angle) per degree. Budget = CV (% of mean I/F) of the
+residual explained by backfitted 1-D i/e/α trends ("geometry") vs what is left.
+
+| region | var | bins | pixels | w | g | θ̄ (°) | floor (I/F) | χ²ν | CV-RMSE % | fRMS % | slope i | slope e | geometry % | leftover % |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| i,e<50 | A | 1017 | 376,796,811 | 0.5228 ± 0.0018 | −0.2896 ± 0.0015 | 24.07 ± 0.49 | 0.00570 | 1.033 | 3.51 | 3.50 | +0.00057 | −0.00087 | 1.94 | 2.92 |
+| i,e<50 | B | 1017 | 377,215,647 | 0.5231 ± 0.0018 | −0.2896 ± 0.0015 | 24.33 ± 0.48 | 0.00566 | 1.030 | 3.48 | 3.45 | +0.00054 | −0.00083 | 1.90 | 2.92 |
+| i,e<50 | C | 1017 | 376,821,599 | 0.5228 ± 0.0018 | −0.2897 ± 0.0015 | 24.08 ± 0.49 | 0.00570 | 1.033 | 3.51 | 3.50 | +0.00057 | −0.00087 | 1.94 | 2.92 |
+| i,e<50 | D | 1017 | 376,536,745 | 0.5226 ± 0.0018 | −0.2897 ± 0.0015 | 23.92 ± 0.50 | 0.00572 | 1.034 | 3.52 | 3.52 | +0.00059 | −0.00089 | 1.96 | 2.92 |
+| i,e<80 | A | 3157 | 822,604,730 | 0.5066 ± 0.0011 | −0.2986 ± 0.0011 | 17.69 ± 0.22 | 0.00700 | 1.796 | 7.27 | 12.04 | +0.00407 | −0.00179 | 5.72 | 4.50 |
+| i,e<80 | B | 3157 | 838,741,823 | 0.5097 ± 0.0011 | −0.2965 ± 0.0011 | 19.92 ± 0.22 | 0.00767 | 1.349 | 7.02 | 10.98 | +0.00334 | −0.00114 | 4.93 | 4.99 |
+| i,e<80 | C | 3157 | 818,739,353 | 0.5048 ± 0.0011 | −0.2998 ± 0.0011 | 17.01 ± 0.24 | 0.00712 | 1.995 | 7.75 | 12.82 | +0.00452 | −0.00205 | 6.27 | 4.56 |
+| i,e<80 | D | 3157 | 811,192,907 | 0.5039 ± 0.0012 | −0.3002 ± 0.0012 | 16.27 ± 0.25 | 0.00721 | 2.196 | 8.18 | 13.57 | +0.00497 | −0.00242 | 6.81 | 4.54 |
+
+**Verdict** (rule: |Δθ̄| between variants > 1σ = significant):
+- **i,e < 50: the cut is not a systematic.** θ̄ shifts vs A: B +0.27° (0.54σ), C +0.01°
+  (0.02σ), D −0.15° (0.30σ); largest pairwise B−D 0.41° (< 1σ). w, g shifts ≤ 0.17σ; all fit
+  metrics agree to < 0.05 percentage points. Any variant gives the same answer here.
+- **i,e < 80: the cut is a significant systematic.** θ̄ spans 16.27° (D) to 19.92° (B),
+  ~15σ: B vs A +2.24° (10.0σ), C vs A −0.68° (2.9σ), D vs A −1.42° (5.7σ); w and g also shift
+  1.1–2.8σ. The harder the cut at high incidence, the lower θ̄ and the worse the fit.
+- **Use B (no cut) for high incidence.** It is best on every geometric diagnostic: lowest
+  χ²ν (1.35 vs 1.80–2.20), CV-RMSE and fRMS, smallest obs/model slopes in i and e, smallest
+  geometry-explained residual (4.93% vs 5.72–6.81%). Interpretation (not proven here): at
+  high incidence the lower tail of a bin's I/F distribution is mostly shadowed facets, which
+  Hapke's shadowing function already includes in the area-averaged I/F; cutting them biases
+  bin means bright at high i, and the fit answers with less roughness. B's cost is a larger
+  non-geometric leftover (4.99% vs ~4.5%) and floor. This questions the "validated shadow
+  filter" rationale above for any domain reaching past i ≈ 50°.
+
+Results: `outputs/diagnostics/dark_cut_sensitivity.csv` (+ `_verdict.csv`, `.png`;
+`outputs/` is gitignored — regenerate with `dark_cut_sensitivity.py summarize`).
+
 ## Data Sources
 
 | parquet | rows | iof filter | notes |
