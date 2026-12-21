@@ -235,6 +235,33 @@ Add `--run-slow` for the real-data tests (they need the /scratch products; roots
 - Geometry tests extend `_write_kernels` / `_analytic` in `test_geometry_synthetic_spice.py`
   instead of reading files from `data/`.
 
+## PR review (Dec 2026)
+
+`.github/workflows/claude-review.yml` runs `anthropics/claude-code-action@v1` (v1.0.298
+when added) as a **review-only** reviewer: inline comments for real problems plus one
+"Claude review:" summary comment, never commits.
+
+- **Triggers:** a PR is opened or marked ready for review (drafts are skipped; pushing new
+  commits does *not* re-run it), or a re-review on demand: comment **`@claude review`** on an
+  open PR. Only OWNER/MEMBER/COLLABORATOR comments count, and the action itself also requires
+  write access. PRs from forks are skipped (`allow_fork_prs` default false).
+- **Secret:** `CLAUDE_CODE_OAUTH_TOKEN`, a GitHub Actions repository secret (repo Settings →
+  Secrets and variables → Actions). Generate it with `claude setup-token`. The Claude GitHub
+  App is **not** needed.
+- **Why it cannot push:** the action gets `github_token: ${{ github.token }}`, the workflow
+  token, limited to the job's `contents: read`. Do not remove that input. Without it the
+  action uses a Claude App token, which always has `contents: write` whatever the
+  `permissions:` block says (action source `src/github/token.ts`). The tool lists in
+  `claude_args` (`--permission-mode default`, read and `gh pr diff/view/comment` only, git
+  writes and Edit/Write denied) are a second layer. Comments are posted as
+  `github-actions[bot]`.
+- **Changing the focus list:** edit step 3 of the `prompt:` block in the workflow. The
+  reviewer reads this file first, so a new CLAUDE.md rule is applied without touching the
+  workflow. Model, tools and turns go in `claude_args` (e.g. `--model ...`). Input names change
+  between action releases: check the action's `docs/usage.md` before editing, don't guess.
+- If an interactive `@claude` workflow (tag mode) is ever added, keep it from also firing on
+  `@claude review`, or both run.
+
 ## Committed Case 1 Result (preliminary DSK, illuminated regime — FULL DATA) — PRE-FIX, INVALIDATED
 
 **Computed on x-mirrored, ET-shifted geometry AND with the incorrect Hapke roughness (see
