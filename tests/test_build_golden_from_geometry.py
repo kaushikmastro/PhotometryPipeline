@@ -4,6 +4,7 @@ import importlib.util
 import json
 from pathlib import Path
 
+import duckdb
 import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
@@ -91,7 +92,43 @@ def test_min_iof_cos_zero_disables_dark_cut(geometry, tmp_path) -> None:
     assert _run(gdir, csv, out, "--min-iof-cos", "0") == 0
     df = pd.read_parquet(out)
     assert df["mean_iof"].min() < 0.01        # dark image now present
-    assert "iof >" not in json.loads(pq.read_schema(out).metadata[b"golden_build"])["where"]
+    meta = json.loads(pq.read_schema(out).metadata[b"golden_build"])
+    assert "COS(RADIANS(incidence))" not in meta["where"]   # no dark cut ...
+    assert bg.POSITIVE_IOF_SQL in meta["where"]             # ... but iof > 0 stays
+    assert meta["require_finite_positive_iof"] is True
+
+
+def test_duckdb_nan_compares_greater_than_zero() -> None:
+    """Why POSITIVE_IOF_SQL needs isfinite(): a bare iof > 0 would keep NaN."""
+    con = duckdb.connect()
+    assert con.execute("SELECT 'NaN'::FLOAT > 0, 'NaN'::DOUBLE > 0").fetchall() == [(True, True)]
+
+
+@pytest.mark.parametrize("min_iof_cos", ["0", "0.0156"])
+def test_non_positive_and_non_finite_iof_never_enter_a_cube(tmp_path, min_iof_cos) -> None:
+    """30 good pixels plus zero, negative, NaN and +-inf I/F, all in one bin."""
+    gdir = tmp_path / "survey"
+    gdir.mkdir()
+    rng = np.random.default_rng(7)
+    good = 0.10 * (1 + 0.01 * rng.standard_normal(30))
+    bad = np.array([0.0, -0.0, 0.0, -1e-4, -0.02, np.nan, np.nan, np.inf, -np.inf])
+    iof = np.concatenate([good, bad])
+    n = len(iof)
+    pd.DataFrame({
+        "incidence": np.full(n, 30.2), "emission": np.full(n, 20.1),
+        "phase": np.full(n, 30.3), "iof": iof,
+    }).to_parquet(gdir / "IMG_BAD_geometry.parquet")
+    csv = tmp_path / "orientation.csv"
+    pd.DataFrame([{"image_id": "IMG_BAD", "status": "PASS"}]).to_csv(csv, index=False)
+
+    out = tmp_path / "cube.parquet"
+    assert _run(gdir, csv, out, "--min-iof-cos", min_iof_cos) == 0
+    df = pd.read_parquet(out)
+    assert len(df) == 1
+    assert int(df["n_pixels"].iloc[0]) == 30
+    assert np.isfinite(df[["mean_iof", "std_iof", "median_iof"]].to_numpy()).all()
+    np.testing.assert_allclose(df["mean_iof"].iloc[0], good.mean(), rtol=1e-6)
+    assert "iof > 0" in bg.pixel_filter_sql(50, 50, min_iof_cos=float(min_iof_cos))
 
 
 def test_li_cut_only_acts_above_its_incidence(geometry, tmp_path) -> None:

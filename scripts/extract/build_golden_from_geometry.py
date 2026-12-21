@@ -8,9 +8,12 @@ intermediate silver parquet:
    ``status`` column is ``PASS``; read from ``<geometry-dir>/<image_id>_geometry.parquet``
    in CSV order. A PASS image whose parquet is absent or unreadable is a hard error unless
    ``--allow-missing`` is given (then it is skipped and listed in the metadata).
-2. Silver cuts: ``incidence < 80 AND emission < 80`` plus the dark-pixel cut
-   ``iof > MIN_IOF_COS * cos(incidence)`` (``--min-iof-cos``, default 0.0156, the silver
-   layer's value; ``0`` disables it entirely).
+2. Silver cuts: ``incidence < 80 AND emission < 80``, a finite positive I/F
+   (``isfinite(iof) AND iof > 0``, always applied: zero, negative, NaN, infinite and NULL
+   I/F never enter a cube), plus the dark-pixel cut ``iof > MIN_IOF_COS * cos(incidence)``
+   (``--min-iof-cos``, default 0.0156, the silver layer's value; ``0`` turns the dark cut
+   off, leaving ``iof > 0``). ``isfinite`` is needed because DuckDB orders NaN above every
+   number, so ``NaN > 0`` is true.
 3. Optional Li-style cut (``--li-cut-iof X --li-cut-min-incidence Y``): drop pixels with
    ``iof < X`` only where ``incidence > Y``.
 4. Golden cuts: ``incidence < --incidence``, ``emission < --emission``, the spherical
@@ -64,6 +67,8 @@ import binning_cubes as bc  # noqa: E402  (sibling script: binning definition li
 SILVER_MAX_INCIDENCE = 80.0
 SILVER_MAX_EMISSION = 80.0
 DEFAULT_MIN_IOF_COS = 0.0156
+# Always applied, whatever the dark cut. isfinite: in DuckDB NaN > x is TRUE for every x.
+POSITIVE_IOF_SQL = "isfinite(iof) AND iof > 0"
 
 COLUMNS = [
     "alpha_grid", "i_grid", "e_grid", "mean_incidence", "mean_emission", "mean_phase",
@@ -93,12 +98,14 @@ def pixel_filter_sql(
     li_cut_iof: float | None = None,
     li_cut_min_incidence: float | None = None,
 ) -> str:
-    """WHERE clause: silver cuts, optional dark/Li cuts, golden domain, triangle filter."""
+    """WHERE clause: silver cuts, finite iof > 0, optional dark/Li cuts, golden domain,
+    triangle filter."""
     if min_iof_cos < 0:
-        raise ValueError("min_iof_cos must be >= 0 (0 disables the dark-pixel cut)")
+        raise ValueError("min_iof_cos must be >= 0 (0 leaves only iof > 0)")
     if (li_cut_iof is None) != (li_cut_min_incidence is None):
         raise ValueError("li_cut_iof and li_cut_min_incidence must be given together")
-    clauses = [f"incidence < {SILVER_MAX_INCIDENCE:g} AND emission < {SILVER_MAX_EMISSION:g}"]
+    clauses = [f"incidence < {SILVER_MAX_INCIDENCE:g} AND emission < {SILVER_MAX_EMISSION:g}",
+               POSITIVE_IOF_SQL]
     if min_iof_cos > 0:
         clauses.append(f"iof > {min_iof_cos!r} * COS(RADIANS(incidence))")
     if li_cut_iof is not None:
@@ -223,7 +230,8 @@ def parse_args(argv=None):
     p.add_argument("--incidence", type=float, default=50.0, help="Incidence upper bound (deg, exclusive)")
     p.add_argument("--emission", type=float, default=50.0, help="Emission upper bound (deg, exclusive)")
     p.add_argument("--min-iof-cos", type=float, default=DEFAULT_MIN_IOF_COS,
-                   help="Dark-pixel cut: keep iof > MIN_IOF_COS*cos(incidence); 0 disables")
+                   help="Dark-pixel cut: keep iof > MIN_IOF_COS*cos(incidence); 0 turns it "
+                        "off (finite iof > 0 is always required)")
     p.add_argument("--li-cut-iof", type=float, default=None,
                    help="Li-style cut: drop iof < this value where incidence > --li-cut-min-incidence")
     p.add_argument("--li-cut-min-incidence", type=float, default=None,
@@ -309,6 +317,7 @@ def main(argv=None) -> int:
         "silver_incidence_max": SILVER_MAX_INCIDENCE,
         "silver_emission_max": SILVER_MAX_EMISSION,
         "min_iof_cos": args.min_iof_cos,
+        "require_finite_positive_iof": True,
         "li_cut_iof": args.li_cut_iof,
         "li_cut_min_incidence": args.li_cut_min_incidence,
         "bin_deg": args.bin_size,
