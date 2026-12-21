@@ -100,7 +100,8 @@ def test_min_iof_cos_zero_disables_dark_cut(geometry, tmp_path) -> None:
 
 def test_duckdb_nan_compares_greater_than_zero() -> None:
     """Why POSITIVE_IOF_SQL needs isfinite(): a bare iof > 0 would keep NaN."""
-    assert duckdb.sql("SELECT 'NaN'::DOUBLE > 0").fetchone()[0] is True
+    con = duckdb.connect()
+    assert con.execute("SELECT 'NaN'::FLOAT > 0, 'NaN'::DOUBLE > 0").fetchall() == [(True, True)]
 
 
 @pytest.mark.parametrize("min_iof_cos", ["0", "0.0156"])
