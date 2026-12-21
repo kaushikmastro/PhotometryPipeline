@@ -19,9 +19,12 @@ Extracted outputs (the formats printed by ``notebooks/hapke_helpers.py``):
   ``[N rows x M columns]`` footer if no FitResult was printed;
 - ``results_df`` tables: w, g, theta_bar with ``_err`` and ``_edge``, cost, red_chi2
   (chi2_nu), nfev, converged; the fitted set is the parameters that have an ``_err``
-  column;
+  column and a non-NaN value in that row (a table holding several cases shows NaN
+  for a parameter a case did not fit; those cells are not recorded);
 - ``metrics_df`` tables: k, cv_rmse_%, frms_%, bias, slope_inc/emi/pha, cv_trend_%,
   cv_other_%, BIC;
+- ``phase_trend`` tables (raw_slope, corr_slope, frms, ...): frms only, into frms_pct
+  (same formula as metrics_df's frms_%);
 - ``floor = X I/F  (Y% of median I/F)``;
 - the ``residual_budget`` printout and its CV_% table;
 - the path of the ``hapke.py`` the notebook imported.
@@ -96,6 +99,7 @@ METRICS_COLUMNS = {
     "slope_inc": "slope_inc", "slope_emi": "slope_emi", "slope_pha": "slope_pha",
     "BIC": "BIC",
 }
+TREND_COLUMNS = {"frms": "frms_pct"}
 BUDGET_LINES = {
     "geometry-explained part": "budget_geometry_explained_pct",
     "non-geometric leftover": "budget_nongeometric_leftover_pct",
@@ -316,14 +320,24 @@ def harvest_notebook(path: Path, label: str) -> Harvest:
                 mapping, is_results = RESULTS_COLUMNS, True
             elif "cv_rmse_%" in colset:
                 mapping, is_results = METRICS_COLUMNS, False
+            elif {"raw_slope", "corr_slope", "frms"} <= colset:
+                # phase_trend table: its frms is metrics_df's frms_% (same formula);
+                # the only source of fRMS for a case metrics_df was not run on
+                mapping, is_results = TREND_COLUMNS, False
             else:
                 continue
             for key, vals in _row_keys(index_names, rows, source, h, where):
+                # A table holding several cases has a column for every parameter any
+                # of them fitted; a row whose value is NaN did not fit that parameter.
+                absent = ({p for p in HAPKE_PARAMS if vals.get(p, "").lower() == "nan"}
+                          if is_results else set())
+                skip = {f"{p}{s}" for p in absent for s in ("", "_err", "_edge")}
                 for col, field in mapping.items():
-                    if col in vals:
+                    if col in vals and col not in skip:
                         h.put(key, field, vals[col], where)
                 if is_results:
-                    fitted = [p for p in HAPKE_PARAMS if f"{p}_err" in colset]
+                    fitted = [p for p in HAPKE_PARAMS
+                              if f"{p}_err" in colset and p not in absent]
                     h.put(key, "fitted_parameters", ",".join(fitted), where)
                     for p in ("B0", "h"):
                         h.put(key, f"{p}_fitted", str(p in fitted), where)
@@ -481,7 +495,8 @@ def write_markdown(path: Path, rows: list[dict], csv_name: str) -> None:
         ("χ²ν", "chi2_nu"), ("converged", "converged"),
     ]
     quality = ident + [
-        ("CV-RMSE %", "cv_rmse_pct"), ("fRMS %", "frms_pct"),
+        ("CV-RMSE %", "cv_rmse_pct"), ("budget: CV-RMSE %", "budget_cv_total_pct"),
+        ("fRMS %", "frms_pct"),
         ("CV_trend %", "cv_trend_pct"), ("CV_other %", "cv_other_pct"),
         ("floor (I/F)", "systematic_floor_iof"),
         ("floor % median", "systematic_floor_pct_median"),

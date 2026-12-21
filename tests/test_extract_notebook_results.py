@@ -258,3 +258,73 @@ def test_case2_h_column_is_harvested(tmp_path: Path):
     assert row["fitted_parameters"] == "w,g,theta_bar,h"
     assert row["systematic_floor_iof"] == "0.00590"
     assert "0.061000 ± 0.004000" in (tmp_path / "res.md").read_text()
+
+
+# results_df(results) after Case 1 and Case 3: one table, NaN where a case did not fit
+RESULTS_MIXED = """\
+                         cost  red_chi2  nfev  converged         w     w_err  w_edge  \\
+case  weighting                                                                        
+case1 floor      5.219966e+02  1.029579     7       True  0.523094  0.001755   False   
+case3 floor      5.201449e+02  1.027954    42       True  0.499157  0.033794   False   
+
+                    g     g_err  g_edge  theta_bar  theta_bar_err  theta_bar_edge  \\
+case  weighting                                                                     
+case1 floor -0.289573  0.001496   False  24.334434       0.480996           False   
+case3 floor -0.248710  0.039600   False  25.216879       0.635377           False   
+
+                        h     h_err h_edge        B0    B0_err B0_edge  
+case  weighting                                                          
+case1 floor           NaN       NaN    NaN       NaN       NaN     NaN  
+case3 floor      0.134265  0.095771  False  1.024341  0.304677   False  
+"""
+
+
+def test_nan_parameter_in_multicase_table_is_not_fitted(tmp_path: Path):
+    nb = new_notebook()
+    nb.cells = [
+        new_code_cell("print(p)", outputs=[_stream(f"{CUBE}\n")]),
+        new_code_cell("display(results_df(results))", outputs=[_plain(RESULTS_MIXED)]),
+    ]
+    path = tmp_path / "hapke_region_50.ipynb"
+    nbformat.write(nb, str(path))
+    rows = {r["case"]: r for r in _run(path, tmp_path / "res.csv")}
+    c1, c3 = rows["case1"], rows["case3"]
+    assert c1["fitted_parameters"] == "w,g,theta_bar"
+    assert (c1["h_fitted"], c1["B0_fitted"]) == ("False", "False")
+    assert all(c1[f] == "" for f in ("h", "h_err", "h_edge", "B0", "B0_err", "B0_edge"))
+    assert c1["theta_bar"] == "24.334434"
+    assert c3["fitted_parameters"] == "w,g,theta_bar,B0,h"
+    assert (c3["B0"], c3["B0_err"], c3["h"], c3["h_err"]) == (
+        "1.024341", "0.304677", "0.134265", "0.095771")
+
+
+# phase_trend table (display(trend_tbl.round(4))): only frms is harvested
+TREND_TABLE = """\
+                     raw_slope  raw_slope_err  corr_slope  corr_slope_err  \\
+case  weighting                                                             
+case3 floor            -0.0021         0.0001     -0.0001             0.0   
+
+                     raw_rel  corr_rel  corr_rel_err  reduction    frms  \\
+case  weighting                                                           
+case3 floor          -1.3976   -0.0660        0.0212    95.2786  3.4625   
+
+                       red_chi2  n_masked  
+case  weighting                            
+case3 floor              1.0269        39  
+"""
+
+
+def test_phase_trend_frms_is_harvested(tmp_path: Path):
+    nb = new_notebook()
+    nb.cells = [
+        new_code_cell("print(p)", outputs=[_stream(f"{CUBE}\n")]),
+        new_code_cell("display(results_df(results))", outputs=[_plain(RESULTS_MIXED)]),
+        new_code_cell("display(trend_tbl.round(4))", outputs=[_plain(TREND_TABLE)]),
+    ]
+    path = tmp_path / "hapke_region_50.ipynb"
+    nbformat.write(nb, str(path))
+    rows = {r["case"]: r for r in _run(path, tmp_path / "res.csv")}
+    assert rows["case3"]["frms_pct"] == "3.4625"
+    # its rounded red_chi2 must not replace results_df's value
+    assert rows["case3"]["chi2_nu"] == "1.027954"
+    assert rows["case1"]["frms_pct"] == ""
