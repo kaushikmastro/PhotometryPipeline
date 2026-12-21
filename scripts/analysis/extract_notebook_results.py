@@ -64,7 +64,7 @@ COLUMNS = [
     "w", "w_err", "w_edge",
     "g", "g_err", "g_edge",
     "theta_bar", "theta_bar_err", "theta_bar_edge",
-    "B0", "B0_fitted", "h", "h_fitted",
+    "B0", "B0_err", "B0_edge", "B0_fitted", "h", "h_err", "h_edge", "h_fitted",
     "converged", "nfev", "cost", "chi2", "chi2_nu",
     "k", "cv_rmse_pct", "frms_pct", "cv_trend_pct", "cv_other_pct",
     "bias", "slope_inc", "slope_emi", "slope_pha", "BIC",
@@ -374,14 +374,22 @@ def notebook_commit(path: Path) -> str:
         return ""
 
 
-def build_rows(paths: list[Path], dark_cut: str) -> tuple[list[dict], list[str]]:
+def build_rows(paths: list[Path], dark_cut: str, cube_must_contain: str | None = None,
+               ) -> tuple[list[dict], list[str], list[str]]:
+    """Rows for every notebook, plus warnings and the notebooks rejected because their
+    printed cube name does not contain ``cube_must_contain`` (none of their rows are kept)."""
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")  # noqa: UP017
-    out, warnings = [], []
+    out, warnings, rejected = [], [], []
     for path in paths:
         label = notebook_label(path)
         sha = hashlib.sha256(path.read_bytes()).hexdigest()
         h = harvest_notebook(path, label)
         warnings += h.warnings
+        cube = h.common.get("cube", "")
+        if cube_must_contain is not None and cube_must_contain not in cube:
+            rejected.append(f"{label}: cube {cube or '(none printed)'!r} does not contain "
+                            f"{cube_must_contain!r}; not harvested")
+            continue
         if not h.rows:
             warnings.append(f"{label}: no fit results found in the saved outputs")
         for (case, weighting), vals in sorted(h.rows.items()):
@@ -392,7 +400,7 @@ def build_rows(paths: list[Path], dark_cut: str) -> tuple[list[dict], list[str]]
                        notebook_sha256=sha, notebook_commit=notebook_commit(path),
                        harvested_utc=now)
             out.append(row)
-    return out, warnings
+    return out, warnings, rejected
 
 
 # --------------------------------------------------------------------------- output
@@ -440,6 +448,14 @@ def _pm(r: dict, p: str) -> str:
     return f"{v} ± {e}" if v and e else v
 
 
+def _fixed_or_fitted(r: dict, p: str) -> str:
+    if r.get(p):
+        return _pm(r, p)
+    if r.get(f"{p}_fitted") == "True":
+        return "fitted"
+    return "not fitted" if r.get(f"{p}_fitted") else ""
+
+
 def _region(r: dict) -> str:
     i, e = r.get("region_i_max", ""), r.get("region_e_max", "")
     return f"i<{i}, e<{e}" if i and e else ""
@@ -460,10 +476,8 @@ def write_markdown(path: Path, rows: list[dict], csv_name: str) -> None:
     params = ident + [
         ("cube", "cube"), ("n_bins", "n_bins"), ("w", lambda r: _pm(r, "w")),
         ("g", lambda r: _pm(r, "g")), ("θ̄ (°)", lambda r: _pm(r, "theta_bar")),
-        ("B0", lambda r: r["B0"] or ("fitted" if r.get("B0_fitted") == "True" else
-                                    ("not fitted" if r.get("B0_fitted") else ""))),
-        ("h", lambda r: r["h"] or ("fitted" if r.get("h_fitted") == "True" else
-                                  ("not fitted" if r.get("h_fitted") else ""))),
+        ("B0", lambda r: _fixed_or_fitted(r, "B0")),
+        ("h", lambda r: _fixed_or_fitted(r, "h")),
         ("χ²ν", "chi2_nu"), ("converged", "converged"),
     ]
     quality = ident + [
@@ -530,12 +544,17 @@ def main(argv: list[str] | None = None) -> int:
                     help="Markdown table (default: --output with .md suffix)")
     ap.add_argument("--replace", action="store_true",
                     help="overwrite rows whose key already exists instead of skipping")
+    ap.add_argument("--cube-must-contain", metavar="TEXT",
+                    help="only harvest notebooks whose printed cube file name contains "
+                         "TEXT (e.g. _nocut), so a run on the wrong cube can't be logged "
+                         "under this --dark-cut label; others are skipped, exit status 1")
     args = ap.parse_args(argv)
 
     for p in args.notebooks:
         if not p.is_file():
             ap.error(f"notebook not found: {p}")
-    new, warnings = build_rows(args.notebooks, args.dark_cut)
+    new, warnings, rejected = build_rows(args.notebooks, args.dark_cut,
+                                         args.cube_must_contain)
     existing, existing_cols = read_csv(args.output)
     merged, added, skipped, replaced = merge(existing, new, args.replace)
     write_csv(args.output, merged, existing_cols)
@@ -546,12 +565,14 @@ def main(argv: list[str] | None = None) -> int:
           f"{len(skipped)} skipped as duplicates, {len(merged)} total; wrote {md}")
     for k in skipped:
         print(f"  duplicate key skipped (use --replace to overwrite): {k}")
+    for r in rejected:
+        print(f"REJECTED: {r}")
     for w in warnings:
         print(f"WARNING: {w}")
     print("\nValues not printed in the notebooks (left blank):")
     for ln in missing_report(new):
         print("  " + ln)
-    return 0
+    return 1 if rejected else 0
 
 
 if __name__ == "__main__":

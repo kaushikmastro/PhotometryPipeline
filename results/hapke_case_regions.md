@@ -28,6 +28,10 @@ The CSV also has slopes, bias, BIC, the full CV budget and provenance
 | hapke_region_80.ipynb | i<80, e<80 | cos0.0156 | case1 | robust_binned | survey_binned_gaskell_dsk256_110825_i80_e80_iqr_v2_provisional.parquet | 3157 | 0.517756 ± 0.000878 | -0.294548 ± 0.000853 | 20.973710 ± 0.233559 | not fitted | not fitted | 10904.502741 | True |
 | hapke_region_80.ipynb | i<80, e<80 | cos0.0156 | case1 | statistical | survey_binned_gaskell_dsk256_110825_i80_e80_iqr_v2_provisional.parquet | 3157 | 0.517236 ± 0.000889 | -0.294666 ± 0.000870 | 20.659357 ± 0.243253 | not fitted | not fitted | 17772.041668 | True |
 | hapke_region_80.ipynb | i<80, e<80 | cos0.0156 | case1 | uniform | survey_binned_gaskell_dsk256_110825_i80_e80_iqr_v2_provisional.parquet | 3157 | 0.506384 ± 0.001083 | -0.298647 ± 0.001076 | 17.625921 ± 0.225775 | not fitted | not fitted | 0.000089 | True |
+| hapke_region_70.ipynb | i<70, e<70 | nocut | case1 | floor | survey_binned_gaskell_dsk256_110825_i70_e70_v2_nocut.parquet | 2351 | 0.516019 ± 0.001033 | -0.292253 ± 0.000958 | 20.887065 ± 0.219587 | not fitted | not fitted | 1.108533 | True |
+| hapke_region_70.ipynb | i<70, e<70 | nocut | case1 | robust_binned | survey_binned_gaskell_dsk256_110825_i70_e70_v2_nocut.parquet | 2351 | 0.519301 ± 0.000891 | -0.293729 ± 0.000845 | 22.155343 ± 0.233578 | not fitted | not fitted | 8715.686585 | True |
+| hapke_region_70.ipynb | i<70, e<70 | nocut | case1 | statistical | survey_binned_gaskell_dsk256_110825_i70_e70_v2_nocut.parquet | 2351 | 0.518586 ± 0.000883 | -0.294241 ± 0.000839 | 21.963067 ± 0.238253 | not fitted | not fitted | 13271.030204 | True |
+| hapke_region_70.ipynb | i<70, e<70 | nocut | case1 | uniform | survey_binned_gaskell_dsk256_110825_i70_e70_v2_nocut.parquet | 2351 | 0.516016 ± 0.001034 | -0.292237 ± 0.000959 | 20.883960 ± 0.219736 | not fitted | not fitted | 0.000043 | True |
 
 ## Fit quality, systematic floor and residual budget
 
@@ -49,3 +53,7 @@ The CSV also has slopes, bias, BIC, the full CV budget and provenance
 | hapke_region_80.ipynb | i<80, e<80 | cos0.0156 | case1 | robust_binned | 7.4839 | 12.6868 | 5.2171 | 5.3657 |  |  |  |  |  |  |
 | hapke_region_80.ipynb | i<80, e<80 | cos0.0156 | case1 | statistical | 7.4462 | 12.5726 | 5.1305 | 5.3966 |  |  |  |  |  |  |
 | hapke_region_80.ipynb | i<80, e<80 | cos0.0156 | case1 | uniform | 7.2723 | 12.0246 | 4.4030 | 5.7879 |  |  |  |  |  |  |
+| hapke_region_70.ipynb | i<70, e<70 | nocut | case1 | floor | 4.6970 | 5.9961 | 1.4921 | 4.4537 | 0.00619 | 4.6 | 3.00 | 3.62 | 38 | 0.095 |
+| hapke_region_70.ipynb | i<70, e<70 | nocut | case1 | robust_binned | 4.7757 | 6.3064 | 1.7960 | 4.4251 |  |  |  |  |  |  |
+| hapke_region_70.ipynb | i<70, e<70 | nocut | case1 | statistical | 4.7685 | 6.2736 | 1.7516 | 4.4351 |  |  |  |  |  |  |
+| hapke_region_70.ipynb | i<70, e<70 | nocut | case1 | uniform | 4.6970 | 5.9952 | 1.4914 | 4.4539 |  |  |  |  |  |  |

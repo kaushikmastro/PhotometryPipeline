@@ -252,7 +252,7 @@ The `iof > 0.01` pre-filter (Config A of `scripts/utils/run_prelim_physfilter.py
 Without the shadow filter (full data): fRMS=24.975%, theta_bar=3.592°, w=0.3806 (from `prelim_physfilter_25799987.out`, Config B, 949 bins).
 
 **Results log:** fit results harvested from executed notebooks live in `results/hapke_case_regions.csv` (one row per notebook × case × weighting × dark_cut; `.md` beside it is regenerated, don't edit), values copied verbatim from saved outputs, blank = not printed.
-Append a new run (read-only on the notebook, on a compute node): `python scripts/analysis/extract_notebook_results.py --notebooks <nb.ipynb ...> --dark-cut <label> --output results/hapke_case_regions.csv` (existing keys are skipped; `--replace` overwrites).
+Append a new run (read-only on the notebook, on a compute node): `python scripts/analysis/extract_notebook_results.py --notebooks <nb.ipynb ...> --dark-cut <label> --cube-must-contain <cube-name-part, e.g. _nocut> --output results/hapke_case_regions.csv` (existing keys are skipped; `--replace` overwrites; notebooks whose printed cube doesn't match are refused, so a stale run can't be logged under the wrong dark_cut).
 
 ## Data Sources
 

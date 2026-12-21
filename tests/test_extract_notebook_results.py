@@ -211,3 +211,50 @@ def test_notebook_is_not_modified(nb_path: Path, tmp_path: Path):
     mtime = nb_path.stat().st_mtime_ns
     _run(nb_path, tmp_path / "res.csv")
     assert nb_path.read_bytes() == before and nb_path.stat().st_mtime_ns == mtime
+
+
+def test_cube_guard_rejects_notebooks_on_other_cubes(nb_path: Path, tmp_path: Path):
+    out = tmp_path / "res.csv"
+    # fixture cube is ..._iqr_v2_provisional.parquet: not a nocut cube
+    assert enr.main(["--notebooks", str(nb_path), "--dark-cut", "nocut", "--output", str(out),
+                     "--cube-must-contain", "_nocut"]) == 1
+    assert _read(out) == []
+    assert enr.main(["--notebooks", str(nb_path), "--dark-cut", "cos0.0156",
+                     "--output", str(out), "--cube-must-contain", "_provisional"]) == 0
+    assert len(_read(out)) == 3
+
+
+# results_df(results).loc["case2"] for a Case 2 fit (h free)
+RESULTS_CASE2 = """\
+                     cost  red_chi2  nfev  converged         w     w_err  w_edge  \\
+weighting                                                                          
+floor        5.100000e+02  1.010000     9       True  0.520000  0.001800   False   
+
+                    g     g_err  g_edge  theta_bar  theta_bar_err  theta_bar_edge  \\
+weighting                                                                           
+floor       -0.290000  0.001500   False  23.500000       0.500000           False   
+
+                   h     h_err  h_edge  
+weighting                               
+floor       0.061000  0.004000   False  
+"""
+
+
+def test_case2_h_column_is_harvested(tmp_path: Path):
+    nb = new_notebook()
+    nb.cells = [
+        new_code_cell("print(p)", outputs=[_stream(f"{CUBE}\n")]),
+        new_code_cell('results[("case2", "floor")] = run_multistart(m, W["floor"], b)\n'
+                      'display(results_df(results).loc["case2"])',
+                      outputs=[_stream("floor = 0.00590 I/F  (3.5% of median I/F)\n"),
+                               _plain(RESULTS_CASE2)]),
+    ]
+    path = tmp_path / "hapke_region_60.ipynb"
+    nbformat.write(nb, str(path))
+    (row,) = _run(path, tmp_path / "res.csv")
+    assert (row["case"], row["weighting"]) == ("case2", "floor")
+    assert (row["h"], row["h_err"], row["h_edge"]) == ("0.061000", "0.004000", "False")
+    assert (row["h_fitted"], row["B0_fitted"], row["B0"]) == ("True", "False", "")
+    assert row["fitted_parameters"] == "w,g,theta_bar,h"
+    assert row["systematic_floor_iof"] == "0.00590"
+    assert "0.061000 ± 0.004000" in (tmp_path / "res.md").read_text()
