@@ -262,6 +262,45 @@ when added) as a **review-only** reviewer: inline comments for real problems plu
 - If an interactive `@claude` workflow (tag mode) is ever added, keep it from also firing on
   `@claude review`, or both run.
 
+**Second reviewer: OpenCodeReview (OCR) + Mistral — advisory only.**
+`.github/workflows/ocr-review.yml` runs Alibaba's `alibaba/open-code-review` action (pinned
+to v1.14.17 by commit SHA, CLI `ocr_version: '1.14.17'`) alongside the Claude review, on the
+same triggers (non-draft PR opened / ready for review; no comment re-trigger). It only
+comments: the job and both steps are `continue-on-error`, so it never fails a PR. **Never
+make it a required status check.** Treat its comments as hints; Claude's review and the
+tests are the gate.
+- `pull_request`, not `pull_request_target` (public repo: secrets must never reach fork
+  PRs); fork PRs are skipped. Token: workflow GITHUB_TOKEN, `contents: read` +
+  `pull-requests: write`, so no pushes.
+- **Secret:** `MISTRAL_API_KEY` (repo Settings → Secrets and variables → Actions). Missing
+  key → the step warns and the review is skipped. **The free Mistral plan may use requests
+  for model training; the repo is public, so this was accepted.** Do not point this
+  workflow at a private repo on the free plan.
+- **Model:** the first step lists the models the key can use (log + job summary, key never
+  printed) and picks the first with chat + tool calls (OCR requires native tool calls),
+  not deprecated, in order: `devstral*` → `codestral*` → `mistral-medium*` (`-latest`
+  aliases and non-`small` first). To force one, set the repository **variable**
+  `OCR_MISTRAL_MODEL` to an exact model ID; if the key can't use it, the list is used.
+- **Mistral quirk:** `llm_extra_body: '{}'` is required. The action's default
+  `{"thinking": {"type": "disabled"}}` is rejected by Mistral (its `ChatCompletionRequest`
+  has `additionalProperties: false`). `review_concurrency: '2'` (CLI default 8) for
+  free-plan rate limits.
+- **Focus and filters:** `.github/ocr/rule.json`, passed as `ocr review --rule` (wins over
+  any `.opencodereview/rule.json`). Two rules (tests, then all `*.py`), both with
+  `merge_system_rule: true` so OCR's built-in Python rule still applies. `include:
+  tests/**/*.py` is needed because OCR skips `test_*.py` by default; notebooks, data,
+  outputs/results/logs, kernels and binary/data extensions are excluded. Style and
+  documentation findings go into the summary (`route_categories`). Keys are `include` /
+  `exclude` (OCR's `system_rules.go`; its CLI reference's "excludes" is a doc slip).
+  When the Claude focus list (above) changes, change this file to match.
+- **Switching model or provider:** a different Mistral model → `OCR_MISTRAL_MODEL` or the
+  regex list in the pick step. Another OpenAI-compatible provider → change `llm_url` (API
+  root ending in `/v1`; OCR appends `/chat/completions`), the secret, and the pick step
+  (or drop it and set `llm_model` directly); check whether that provider accepts the
+  action's default `llm_extra_body`. Anthropic → `llm_protocol: anthropic`. Upgrading OCR:
+  bump the action SHA and `ocr_version` together, and re-read the action's `action.yml`
+  inputs (they change often) — don't guess.
+
 ## Committed Case 1 Result (preliminary DSK, illuminated regime — FULL DATA) — PRE-FIX, INVALIDATED
 
 **Computed on x-mirrored, ET-shifted geometry AND with the incorrect Hapke roughness (see
