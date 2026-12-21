@@ -1,0 +1,116 @@
+name: OCR review (Mistral, advisory)
+
+# Second, ADVISORY reviewer: Alibaba OpenCodeReview (OCR) with a Mistral model.
+# Documented in .claude/CLAUDE.md, "PR review (Dec 2026)". Runs alongside the Claude
+# review (claude-review.yml); it only comments and never fails the PR. Do not make it a
+# required status check.
+#
+# pull_request (not pull_request_target): this repo is public, and secrets must never
+# reach code from fork PRs. Fork PRs are skipped below; GitHub withholds secrets from
+# them anyway.
+#
+# Review focus and file filters: .github/ocr/rule.json (passed as `ocr review --rule`).
+
+on:
+  pull_request:
+    types: [opened, ready_for_review]
+
+permissions: {}
+
+concurrency:
+  group: ocr-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  ocr-review:
+    if: >-
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true   # advisory: a failure here never fails the workflow
+    permissions:
+      contents: read          # checkout; no push possible with this token
+      pull-requests: write    # inline comments + the sticky summary comment
+
+    steps:
+      # Lists the models this key can use (shown in the log and the job summary; the key
+      # is never printed) and picks the first available of Devstral, Codestral,
+      # mistral-medium that supports chat + tool calls (OCR needs native tool calls).
+      # Set the repository variable OCR_MISTRAL_MODEL to force a specific model ID.
+      - name: List Mistral models and pick one
+        id: model
+        continue-on-error: true
+        env:
+          MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
+          MODEL_OVERRIDE: ${{ vars.OCR_MISTRAL_MODEL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MISTRAL_API_KEY}" ]; then
+            echo "::warning::MISTRAL_API_KEY secret is not set; skipping the OCR review."
+            exit 1
+          fi
+          models="$RUNNER_TEMP/mistral-models.json"
+          curl -sS --fail-with-body --max-time 30 \
+               -H "Authorization: Bearer ${MISTRAL_API_KEY}" \
+               https://api.mistral.ai/v1/models -o "$models" \
+            || { echo "::warning::GET /v1/models failed: $(head -c 500 "$models" 2>/dev/null)"; exit 1; }
+
+          {
+            echo "### Mistral models available to MISTRAL_API_KEY"
+            echo
+            echo "| id | chat | tool calls | deprecation |"
+            echo "|---|---|---|---|"
+            jq -r '.data[] | "| \(.id) | \(.capabilities.completion_chat) | \(.capabilities.function_calling) | \(.deprecation // "-") |"' "$models" | sort
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+          usable='[.data[] | select(.capabilities.completion_chat == true
+                                    and .capabilities.function_calling == true
+                                    and .deprecation == null) | .id] | unique'
+          pick() {
+            jq -r --arg re "$1" "$usable"' | map(select(test($re)))
+              | sort_by((if endswith("-latest") then 0 else 1 end), (if test("small") then 1 else 0 end), .)
+              | .[0] // empty' "$models"
+          }
+
+          model=""
+          if [ -n "${MODEL_OVERRIDE}" ]; then
+            if jq -e --arg m "$MODEL_OVERRIDE" '.data | any(.id == $m)' "$models" >/dev/null; then
+              model="$MODEL_OVERRIDE"
+            else
+              echo "::warning::OCR_MISTRAL_MODEL=${MODEL_OVERRIDE} is not available to this key; falling back to the preference list."
+            fi
+          fi
+          for re in '^devstral' '^codestral' '^mistral-medium'; do
+            [ -n "$model" ] && break
+            model="$(pick "$re")"
+          done
+          if [ -z "$model" ]; then
+            echo "::warning::No Devstral, Codestral or mistral-medium model with tool calls is available to this key; skipping the OCR review."
+            exit 1
+          fi
+          echo "Selected model: $model" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "model=$model" >> "$GITHUB_OUTPUT"
+
+      - name: OpenCodeReview
+        if: steps.model.outputs.model != ''
+        continue-on-error: true
+        uses: alibaba/open-code-review@b3d51d1260798705a67a6e771b5d2c1b35d1bc79 # v1.14.17
+        with:
+          ocr_version: '1.14.17'
+          # Mistral's OpenAI-compatible Chat Completions API; OCR appends /chat/completions.
+          llm_url: https://api.mistral.ai/v1
+          llm_auth_token: ${{ secrets.MISTRAL_API_KEY }}
+          llm_model: ${{ steps.model.outputs.model }}
+          llm_use_anthropic: 'false'
+          llm_protocol: openai
+          # The action's default extra_body is {"thinking": {"type": "disabled"}}; Mistral's
+          # ChatCompletionRequest has additionalProperties: false and would reject it.
+          llm_extra_body: '{}'
+          rule: .github/ocr/rule.json
+          # Free-plan rate limits: fewer parallel LLM calls than the CLI default (8).
+          review_concurrency: '2'
+          # Style/documentation findings go into the summary, not inline.
+          route_categories: 'style,documentation'
+          sticky_summary: 'true'
+          upload_artifacts: 'true'
