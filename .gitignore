@@ -72,7 +72,9 @@ scripts/adhoc/
 # logs and generated outputs (not tracked)
 *.log
 outputs/
-results/
+results/*
+!results/hapke_case_regions.csv
+!results/hapke_case_regions.md
 results_tif/
 recovered_code.txt
 

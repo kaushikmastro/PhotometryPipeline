@@ -25,7 +25,7 @@ jobs:
       - name: Install project (editable) and test dependencies
         run: |
           python -m pip install -e .
-          python -m pip install pandas pyarrow planetaryimage pvl requests matplotlib duckdb astropy hypothesis pytest ruff
+          python -m pip install nbformat pandas pyarrow planetaryimage pvl requests matplotlib duckdb astropy hypothesis pytest ruff
 
       - name: Print Python version and installed packages
         run: |
