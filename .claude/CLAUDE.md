@@ -183,6 +183,58 @@ independent Hapke 2012 implementation plus darkening/branch-continuity checks
 (`tests/test_hapke_roughness.py`). Note Hapke's own S can exceed 1 (up to ~1.07 at large e,
 alpha) and rough I/F can exceed smooth near alpha = 0 at grazing i = e -- neither is a bug.
 
+## CI and regression tests (Dec 2026)
+
+**CI** (`.github/workflows/python-ci.yml`): `pytest tests/` on Python **3.11 and 3.12**
+(matrix, `fail-fast: false`, pip cache), on every push and on PRs to `main`. About 15 s of
+tests per job on one core. No /scratch, no network: every SPICE kernel the suite uses is
+built in `tmp_path`. Tests marked `@pytest.mark.slow` (real-data products) are skipped
+unless `--run-slow` is given (`tests/conftest.py`). **3.10 is not supported:** `setup.cfg`
+has `python_requires >= 3.11` and `geometry_engine.py` uses `datetime.UTC`; widen the
+matrix only together with `python_requires`.
+
+**What guards which bug** (each was checked to fail on the pre-fix code: the Hapke tests
+on `13a2955~1`, the geometry tests on tag `pre-mirror-fix`):
+
+| test | guards | tolerance (derivation in the file) |
+|---|---|---|
+| `test_hapke_independent_reference.py::test_hapke_matches_independent_hapke_2012_implementation` | roughness bug: scalar Hapke 2012 eqs. 12.45-12.55 written in the test, 4212 (i, e, psi) geometries x 8 rough + 2 smooth cases | rtol 1e-11 (psi = 0: 1e-7, arccos conditioning); measured <= 1.3e-15. Pre-fix code: off by up to x1509 |
+| `..._independent_reference.py::test_theta_bar_zero_equals_smooth_model` | theta_bar = 0 (the fit's lower bound) equals `enable_roughness=False` | rtol 1e-9; measured 1.3e-12 |
+| `test_hapke_roughness.py` (Oct 2026) | pinned Hapke 2012 values, reciprocity, rough <= smooth for alpha >= 5, darkening at alpha >= 60, branch continuity | see file |
+| `test_reflectance_invariants.py` (Oct 2026) | reciprocity of every model (rtol 1e-9), theta_bar -> 0 smooth limit | see file |
+| `test_hapke_fit_recovery.py` | round trip: noise-free I/F from known (w, g, theta_bar) recovered by `LeastSquaresFitter` | abs 1e-4 |
+| `test_geometry_synthetic_spice.py::test_engine_geometry_matches_analytic_sphere[survey/hamo/lamo]` | X-mirror: `compute_geometry()` i, e, alpha, range, iof per (row, col) vs analytic ray/sphere geometry; column 0 -> -X Survey, +X HAMO/LAMO (hard-coded, not read from `SAMPLE_AXIS_BY_PHASE`) | angles 1e-5 deg (float32 storage); range 1e-12 rel + 2.4e-7 km / cos e (LT+S rounding through the SSB); pre-fix Survey: incidence off by up to 101 deg |
+| `..._synthetic_spice.py::test_pre_fix_ray_order_is_caught_on_survey` | replays the pre-fix `compute_pixel_rays` (corner interpolation, col 0 = c0 = +X): the getfov corner check must raise; with it bypassed, the geometry is off by > 30 deg and `orientation_check` says FAILED | — |
+| `..._synthetic_spice.py::test_mid_exposure_et_converts_milliseconds` | exposure-time bug: ET = SCLK start + 0.5 x exposure in seconds (pre-fix: 5 s late for 10 ms) | 1e-6 s |
+| `..._synthetic_spice.py::test_unconfigured_phase_raises_before_spice` | RC/approach/unknown phases raise before any geometry is written | — |
+| `test_geometry_engine.py` (Oct 2026) | ray-grid sign conventions, getfov corner matching, `exposure_duration_seconds` units, `orientation_check` on a synthetic disk; slow: real-data orientation controls | see file |
+
+The synthetic SPICE setup (`_write_kernels`): LSK, type-1 SCLK for -203, spherical Vesta
+(R = 250 km) with a fixed TK body frame, stationary Sun/Vesta/Dawn in a type-8 SPK, a
+fixed TK camera frame, and an IK for DAWN_FC2 (64 x 64 pinhole, CORNERS in the real FC2
+getfov order). All bodies are stationary, so LT+S changes the geometry only by rounding.
+
+**Run locally** (never on the login node: rule 4 above):
+```
+srun --nodes=1 --ntasks=1 --cpus-per-task=4 --mem=8G --partition=main --qos=standard \
+     --time=00:10:00 bash -c 'source ~/miniforge3/etc/profile.d/conda.sh; \
+     conda activate photomc_env; python -m pytest tests/ -q'
+```
+Add `--run-slow` for the real-data tests (they need the /scratch products; roots via
+`GEOMETRY_V2_ROOT` / `GEOMETRY_V1_ROOT`).
+
+**Adding a test.**
+- Physics references must be independent of the code they test: write them from the
+  paper's equations, never by transcribing `src/`.
+- Derive each tolerance from the arithmetic (float32 storage, conditioning, ulp of the
+  largest intermediate) and state it in a comment. Never loosen one to make a test pass.
+  If a new test fails on current code, stop and investigate; it may be a real bug.
+- Check that a regression test fails on the pre-fix commit (scratch `git worktree` +
+  `PYTHONPATH=<worktree>/src`), or replay the old code as a negative control in the test.
+- Anything needing real data or longer than a few seconds gets `@pytest.mark.slow`.
+- Geometry tests extend `_write_kernels` / `_analytic` in `test_geometry_synthetic_spice.py`
+  instead of reading files from `data/`.
+
 ## Committed Case 1 Result (preliminary DSK, illuminated regime — FULL DATA) — PRE-FIX, INVALIDATED
 
 **Computed on x-mirrored, ET-shifted geometry AND with the incorrect Hapke roughness (see
