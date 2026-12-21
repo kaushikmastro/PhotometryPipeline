@@ -1,0 +1,558 @@
+#!/usr/bin/env python3
+"""Harvest Hapke fit results from executed notebooks into a CSV results log.
+
+Reads each notebook's saved outputs. The notebook is never executed or written.
+Every value in the table is the token exactly as the notebook printed it: nothing is
+recomputed, rounded or estimated, and a value that was not printed stays blank.
+
+Cell *source* is read only to say which fit a printed output belongs to:
+- ``results_df(results).loc["case1"]`` drops the case level from the printed table, so
+  the case comes from the ``.loc[...]``;
+- the ``floor = ...`` line belongs to the single ``results[(case, weighting)] = ...``
+  assignment in its cell;
+- the residual budget belongs to the ``residual_budget(case, weighting)`` call.
+
+Extracted outputs (the formats printed by ``notebooks/hapke_helpers.py``):
+- golden-cube path (stdout line ending in ``.parquet``), which gives the region
+  (``_i<N>_e<M>_`` in the file name);
+- n_bins from ``'n_obs': N`` in a printed ``FitResult``, or the cube's
+  ``[N rows x M columns]`` footer if no FitResult was printed;
+- ``results_df`` tables: w, g, theta_bar with ``_err`` and ``_edge``, cost, red_chi2
+  (chi2_nu), nfev, converged; the fitted set is the parameters that have an ``_err``
+  column;
+- ``metrics_df`` tables: k, cv_rmse_%, frms_%, bias, slope_inc/emi/pha, cv_trend_%,
+  cv_other_%, BIC;
+- ``floor = X I/F  (Y% of median I/F)``;
+- the ``residual_budget`` printout and its CV_% table;
+- the path of the ``hapke.py`` the notebook imported.
+
+When the same field is printed more than once for one (case, weighting), the last
+printed value wins and any disagreement is reported.
+
+The CSV is a log: new rows are appended, and a row whose key (notebook, case,
+weighting, dark_cut) is already present is skipped unless ``--replace`` is given.
+Every notebook fits each case under several weightings, so the weighting is part of
+the key. The Markdown table next to the CSV is regenerated from the whole log on
+every run.
+
+Usage (from the repo root, on a compute node):
+    python scripts/analysis/extract_notebook_results.py \
+        --notebooks notebooks/hapke_region_50.ipynb notebooks/hapke_region_60.ipynb \
+        --dark-cut cos0.0156 --output results/hapke_case_regions.csv
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import re
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+import nbformat
+
+KEY = ("notebook", "case", "weighting", "dark_cut")
+
+COLUMNS = [
+    "notebook", "case", "weighting", "dark_cut",
+    "region_i_max", "region_e_max", "cube",
+    "n_images", "n_bins", "n_px",
+    "fitted_parameters",
+    "w", "w_err", "w_edge",
+    "g", "g_err", "g_edge",
+    "theta_bar", "theta_bar_err", "theta_bar_edge",
+    "B0", "B0_fitted", "h", "h_fitted",
+    "converged", "nfev", "cost", "chi2", "chi2_nu",
+    "k", "cv_rmse_pct", "frms_pct", "cv_trend_pct", "cv_other_pct",
+    "bias", "slope_inc", "slope_emi", "slope_pha", "BIC",
+    "systematic_floor_iof", "systematic_floor_pct_median",
+    "budget_geometry_explained_pct", "budget_nongeometric_leftover_pct",
+    "budget_leftover_over_noise",
+    "budget_cv_total_pct", "budget_cv_after_i_pct", "budget_cv_after_ie_pct",
+    "budget_cv_after_iep_pct", "budget_cv_after_backfit_pct", "budget_cv_noise_pct",
+    "hapke_module", "cube_path",
+    "notebook_sha256", "notebook_commit", "harvested_utc",
+]
+
+# Columns that say where a row came from, not what a fit gave. They are left out of
+# the "not printed" report.
+PROVENANCE = {
+    "notebook", "case", "weighting", "dark_cut", "fitted_parameters",
+    "B0_fitted", "h_fitted", "notebook_sha256", "notebook_commit", "harvested_utc",
+}
+
+HAPKE_PARAMS = ("w", "g", "theta_bar", "B0", "h")
+
+RESULTS_COLUMNS = {
+    "cost": "cost", "red_chi2": "chi2_nu", "nfev": "nfev", "converged": "converged",
+    **{f"{p}{s}": f"{p}{s}" for p in HAPKE_PARAMS for s in ("", "_err", "_edge")},
+}
+METRICS_COLUMNS = {
+    "k": "k", "cv_rmse_%": "cv_rmse_pct", "frms_%": "frms_pct",
+    "cv_trend_%": "cv_trend_pct", "cv_other_%": "cv_other_pct", "bias": "bias",
+    "slope_inc": "slope_inc", "slope_emi": "slope_emi", "slope_pha": "slope_pha",
+    "BIC": "BIC",
+}
+BUDGET_LINES = {
+    "geometry-explained part": "budget_geometry_explained_pct",
+    "non-geometric leftover": "budget_nongeometric_leftover_pct",
+    "leftover / noise": "budget_leftover_over_noise",
+}
+BUDGET_TABLE = [  # (label prefix, column)
+    ("total residual", "budget_cv_total_pct"),
+    ("after removing i+e+p trend", "budget_cv_after_iep_pct"),
+    ("after removing i+e trend", "budget_cv_after_ie_pct"),
+    ("after removing i trend", "budget_cv_after_i_pct"),
+    ("after i+e+", "budget_cv_after_backfit_pct"),
+    ("noise of bin means", "budget_cv_noise_pct"),
+]
+
+NUM = r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?"
+RE_FOOTER = re.compile(r"^\[(\d+) rows x (\d+) columns\]$")
+RE_FLOOR = re.compile(rf"^floor\s*=\s*({NUM})\s*I/F\s*\(\s*({NUM})%\s*of median I/F\)")
+RE_BUDGET_LINE = re.compile(rf"^\s*(.+?)\s*:\s*({NUM})\s*(%|×|x)?\s*$")
+RE_N_OBS = re.compile(r"'n_obs':\s*(\d+)")
+RE_REGION = re.compile(r"_i(\d+)_e(\d+)_")
+RE_LOC_CASE = re.compile(r"\.loc\[\s*[\"'](\w+)[\"']\s*\]")
+RE_RESULTS_ASSIGN = re.compile(
+    r"results\[\(\s*[\"'](\w+)[\"']\s*,\s*[\"'](\w+)[\"']\s*\)\]\s*=(?!=)")
+RE_BUDGET_CALL = re.compile(
+    r"residual_budget\(\s*[\"'](\w+)[\"']\s*,\s*[\"'](\w+)[\"']")
+
+
+# --------------------------------------------------------------------------- parsing
+def parse_frame(text: str):
+    """Parse a pandas DataFrame ``text/plain`` repr into strings.
+
+    Handles column wrapping (blocks separated by blank lines, ``\\`` continuations),
+    named indexes and sparse MultiIndex labels. Labels and values must not contain
+    spaces. Returns ``(index_names, columns, rows)`` with ``rows`` a list of
+    ``(index_tuple, {column: token})``, or None if the text is not such a table.
+    """
+    lines = [ln.rstrip() for ln in text.splitlines()]
+    lines = [ln for ln in lines if not RE_FOOTER.match(ln.strip())]
+    blocks, cur = [], []
+    for ln in lines:
+        if ln.strip():
+            cur.append(ln)
+        elif cur:
+            blocks.append(cur)
+            cur = []
+    if cur:
+        blocks.append(cur)
+    if not blocks:
+        return None
+
+    index_names: list[str] = []
+    columns: list[str] = []
+    rows: list[tuple[tuple, dict]] | None = None
+    for block in blocks:
+        header = block[0].rstrip("\\").split()
+        body = block[1:]
+        ncols = len(header)
+        if not header or not body:
+            return None
+        names: list[str] = []
+        if len(body[0].split()) <= ncols:
+            names = body[0].split()
+            body = body[1:]
+        parsed = []
+        for ln in body:
+            tok = ln.rstrip("\\").split()
+            if len(tok) < ncols + 1 or "..." in tok:
+                return None
+            parsed.append((tok[:-ncols], tok[-ncols:]))
+        nlev = len(names) if names else max(len(i) for i, _ in parsed)
+        prev: list[str] = []
+        block_rows = []
+        for idx, vals in parsed:
+            if len(idx) > nlev:
+                return None
+            if len(idx) < nlev:  # sparse MultiIndex: outer labels repeat
+                if len(prev) < nlev:
+                    return None
+                idx = prev[: nlev - len(idx)] + idx
+            prev = idx
+            block_rows.append((tuple(idx), dict(zip(header, vals, strict=True))))
+        if rows is None:
+            rows, index_names = block_rows, names
+        else:
+            if [r[0] for r in rows] != [r[0] for r in block_rows]:
+                return None
+            for (_, have), (_, new) in zip(rows, block_rows, strict=True):
+                have.update(new)
+        columns += header
+    return index_names, columns, rows
+
+
+def code_cells(nb) -> list[tuple[int, str, list[tuple[str, str]]]]:
+    """(cell index, source, [(kind, text)]) for each code cell; kind 'stream' or 'plain'."""
+    cells = []
+    for i, cell in enumerate(nb.cells):
+        if cell.cell_type != "code":
+            continue
+        outs = []
+        for o in cell.get("outputs", []):
+            if o.output_type == "stream":
+                outs.append(("stream", o.text))
+            elif o.output_type in ("execute_result", "display_data"):
+                txt = o.get("data", {}).get("text/plain")
+                if txt is not None:
+                    outs.append(("plain", txt))
+        cells.append((i, cell.source, outs))
+    return cells
+
+
+class Harvest:
+    """Values for one notebook: notebook-level fields plus per-(case, weighting) rows."""
+
+    def __init__(self, label: str):
+        self.label = label
+        self.common: dict[str, str] = {}
+        self.rows: dict[tuple[str, str], dict[str, str]] = {}
+        self.warnings: list[str] = []
+
+    def put(self, key: tuple[str, str], field: str, value: str, where: str) -> None:
+        row = self.rows.setdefault(key, {})
+        old = row.get(field)
+        if old is not None and old != value:
+            self.warnings.append(
+                f"{self.label}: {key[0]}/{key[1]} {field} printed as {old} and later as "
+                f"{value} ({where}); kept the later value")
+        row[field] = value
+
+
+def _row_keys(index_names, rows, source, h: Harvest, where: str):
+    """Yield ((case, weighting), values) for a results/metrics table."""
+    if "case" in index_names and "weighting" in index_names:
+        ci, wi = index_names.index("case"), index_names.index("weighting")
+        for idx, vals in rows:
+            yield (idx[ci], idx[wi]), vals
+        return
+    if index_names == ["weighting"]:
+        cases = set(RE_LOC_CASE.findall(source))
+        if len(cases) == 1:
+            case = cases.pop()
+            for idx, vals in rows:
+                yield (case, idx[0]), vals
+            return
+    h.warnings.append(f"{h.label}: {where}: cannot tell which case the table belongs "
+                      f"to (index {index_names}); table skipped")
+
+
+def harvest_notebook(path: Path, label: str) -> Harvest:
+    nb = nbformat.read(str(path), as_version=4)
+    h = Harvest(label)
+    cubes: dict[str, str] = {}
+    n_obs: set[str] = set()
+    footers: set[str] = set()
+    modules: set[str] = set()
+
+    for ci, source, outs in code_cells(nb):
+        where = f"cell {ci}"
+        budget_target = RE_BUDGET_CALL.findall(source)
+        assigns = RE_RESULTS_ASSIGN.findall(source)
+        for kind, text in outs:
+            if kind == "stream":
+                for ln in text.splitlines():
+                    s = ln.strip()
+                    if s.endswith(".parquet") and " " not in s:
+                        cubes[Path(s).name] = s
+                    if s.endswith("hapke.py") and " " not in s:
+                        modules.add(s)
+                    m = RE_FLOOR.match(s)
+                    if m:
+                        if len(set(assigns)) == 1:
+                            key = assigns[0]
+                            h.put(key, "systematic_floor_iof", m.group(1), where)
+                            h.put(key, "systematic_floor_pct_median", m.group(2), where)
+                        else:
+                            h.warnings.append(f"{label}: {where}: floor line printed but "
+                                              "its fit cannot be identified; skipped")
+                    m = RE_BUDGET_LINE.match(ln)
+                    if m and m.group(1) in BUDGET_LINES:
+                        if len(budget_target) == 1:
+                            h.put(budget_target[0], BUDGET_LINES[m.group(1)],
+                                  m.group(2), where)
+                        else:
+                            h.warnings.append(f"{label}: {where}: budget line without a "
+                                              "single residual_budget(...) call; skipped")
+                continue
+
+            # text/plain of a displayed object
+            n_obs.update(RE_N_OBS.findall(text))
+            for ln in text.splitlines():
+                m = RE_FOOTER.match(ln.strip())
+                if m:
+                    footers.add(m.group(1))
+            first = text.strip().splitlines()[0] if text.strip() else ""
+            if first.split() == ["CV_%"]:  # residual_budget's returned table
+                if len(budget_target) != 1:
+                    h.warnings.append(f"{label}: {where}: CV_% table without a single "
+                                      "residual_budget(...) call; skipped")
+                    continue
+                for ln in text.splitlines()[1:]:
+                    m = re.match(rf"^(.*\S)\s+({NUM})\s*$", ln)
+                    if not m:
+                        continue
+                    lab = m.group(1).strip()
+                    for prefix, col in BUDGET_TABLE:
+                        if lab.startswith(prefix):
+                            h.put(budget_target[0], col, m.group(2), where)
+                            break
+                    else:
+                        h.warnings.append(f"{label}: {where}: unknown budget row "
+                                          f"'{lab}' not recorded")
+                continue
+            parsed = parse_frame(text)
+            if parsed is None:
+                continue
+            index_names, columns, rows = parsed
+            colset = set(columns)
+            if {"w", "g", "theta_bar", "red_chi2"} <= colset:
+                mapping, is_results = RESULTS_COLUMNS, True
+            elif "cv_rmse_%" in colset:
+                mapping, is_results = METRICS_COLUMNS, False
+            else:
+                continue
+            for key, vals in _row_keys(index_names, rows, source, h, where):
+                for col, field in mapping.items():
+                    if col in vals:
+                        h.put(key, field, vals[col], where)
+                if is_results:
+                    fitted = [p for p in HAPKE_PARAMS if f"{p}_err" in colset]
+                    h.put(key, "fitted_parameters", ",".join(fitted), where)
+                    for p in ("B0", "h"):
+                        h.put(key, f"{p}_fitted", str(p in fitted), where)
+
+    if len(cubes) == 1:
+        name, full = next(iter(cubes.items()))
+        h.common.update(cube=name, cube_path=full)
+        m = RE_REGION.search(name)
+        if m:
+            h.common.update(region_i_max=m.group(1), region_e_max=m.group(2))
+    elif len(cubes) > 1:
+        h.warnings.append(f"{label}: several .parquet paths printed {sorted(cubes)}; "
+                          "cube left blank")
+    n_bins = n_obs or footers
+    if len(n_bins) == 1:
+        h.common["n_bins"] = next(iter(n_bins))
+    elif len(n_bins) > 1:
+        h.warnings.append(f"{label}: conflicting bin counts {sorted(n_bins)}; "
+                          "n_bins left blank")
+    if len(modules) == 1:
+        h.common["hapke_module"] = next(iter(modules))
+    return h
+
+
+# --------------------------------------------------------------------------- provenance
+def notebook_label(path: Path) -> str:
+    """Path relative to the enclosing git checkout (stable across cwd), else absolute."""
+    p = path.resolve()
+    for parent in p.parents:
+        if (parent / ".git").exists():
+            return p.relative_to(parent).as_posix()
+    return p.as_posix()
+
+
+def notebook_commit(path: Path) -> str:
+    """Last commit touching the notebook, 'dirty' if it differs from HEAD, '' if untracked."""
+    p = path.resolve()
+    try:
+        run = lambda *a: subprocess.run(  # noqa: E731
+            ["git", "-C", str(p.parent), *a], capture_output=True, text=True, timeout=30)
+        log = run("log", "-1", "--format=%h", "--", p.name)
+        if log.returncode != 0 or not log.stdout.strip():
+            return ""
+        if run("diff", "--quiet", "HEAD", "--", p.name).returncode != 0:
+            return "dirty"
+        return log.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def build_rows(paths: list[Path], dark_cut: str) -> tuple[list[dict], list[str]]:
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")  # noqa: UP017
+    out, warnings = [], []
+    for path in paths:
+        label = notebook_label(path)
+        sha = hashlib.sha256(path.read_bytes()).hexdigest()
+        h = harvest_notebook(path, label)
+        warnings += h.warnings
+        if not h.rows:
+            warnings.append(f"{label}: no fit results found in the saved outputs")
+        for (case, weighting), vals in sorted(h.rows.items()):
+            row = dict.fromkeys(COLUMNS, "")
+            row.update(h.common)
+            row.update(vals)
+            row.update(notebook=label, case=case, weighting=weighting, dark_cut=dark_cut,
+                       notebook_sha256=sha, notebook_commit=notebook_commit(path),
+                       harvested_utc=now)
+            out.append(row)
+    return out, warnings
+
+
+# --------------------------------------------------------------------------- output
+def merge(existing: list[dict], new: list[dict], replace: bool):
+    key = lambda r: tuple(r.get(k, "") for k in KEY)  # noqa: E731
+    have = {key(r): i for i, r in enumerate(existing)}
+    merged = [dict(r) for r in existing]
+    added, skipped, replaced = 0, [], 0
+    for r in new:
+        k = key(r)
+        if k in have:
+            if replace:
+                merged[have[k]] = r
+                replaced += 1
+            else:
+                skipped.append(k)
+            continue
+        have[k] = len(merged)
+        merged.append(r)
+        added += 1
+    return merged, added, skipped, replaced
+
+
+def read_csv(path: Path) -> tuple[list[dict], list[str]]:
+    if not path.exists():
+        return [], []
+    with path.open(newline="") as f:
+        reader = csv.DictReader(f)
+        return list(reader), list(reader.fieldnames or [])
+
+
+def write_csv(path: Path, rows: list[dict], extra_cols: list[str]) -> None:
+    cols = COLUMNS + [c for c in extra_cols if c not in COLUMNS]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with tmp.open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore", restval="")
+        w.writeheader()
+        w.writerows(rows)
+    tmp.replace(path)
+
+
+def _pm(r: dict, p: str) -> str:
+    v, e = r.get(p, ""), r.get(f"{p}_err", "")
+    return f"{v} ± {e}" if v and e else v
+
+
+def _region(r: dict) -> str:
+    i, e = r.get("region_i_max", ""), r.get("region_e_max", "")
+    return f"i<{i}, e<{e}" if i and e else ""
+
+
+def _table(rows: list[dict], spec: list[tuple[str, object]]) -> list[str]:
+    head = [h for h, _ in spec]
+    lines = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
+    for r in rows:
+        cells = [(f(r) if callable(f) else r.get(f, "")) for _, f in spec]
+        lines.append("| " + " | ".join(str(c).replace("|", "\\|") for c in cells) + " |")
+    return lines
+
+
+def write_markdown(path: Path, rows: list[dict], csv_name: str) -> None:
+    ident = [("notebook", lambda r: Path(r["notebook"]).name), ("region", _region),
+             ("dark cut", "dark_cut"), ("case", "case"), ("weighting", "weighting")]
+    params = ident + [
+        ("cube", "cube"), ("n_bins", "n_bins"), ("w", lambda r: _pm(r, "w")),
+        ("g", lambda r: _pm(r, "g")), ("θ̄ (°)", lambda r: _pm(r, "theta_bar")),
+        ("B0", lambda r: r["B0"] or ("fitted" if r.get("B0_fitted") == "True" else
+                                    ("not fitted" if r.get("B0_fitted") else ""))),
+        ("h", lambda r: r["h"] or ("fitted" if r.get("h_fitted") == "True" else
+                                  ("not fitted" if r.get("h_fitted") else ""))),
+        ("χ²ν", "chi2_nu"), ("converged", "converged"),
+    ]
+    quality = ident + [
+        ("CV-RMSE %", "cv_rmse_pct"), ("fRMS %", "frms_pct"),
+        ("CV_trend %", "cv_trend_pct"), ("CV_other %", "cv_other_pct"),
+        ("floor (I/F)", "systematic_floor_iof"),
+        ("floor % median", "systematic_floor_pct_median"),
+        ("budget: geometry %", "budget_geometry_explained_pct"),
+        ("budget: leftover %", "budget_nongeometric_leftover_pct"),
+        ("leftover / noise", "budget_leftover_over_noise"),
+        ("noise of bin means %", "budget_cv_noise_pct"),
+    ]
+    rows = sorted(rows, key=lambda r: (r.get("dark_cut", ""), r.get("notebook", ""),
+                                       r.get("case", ""), r.get("weighting", "")))
+    text = [
+        "# Hapke fit results by region",
+        "",
+        f"Generated from `{csv_name}` by `scripts/analysis/extract_notebook_results.py`;",
+        "do not edit by hand. Values are copied verbatim from the notebooks' saved",
+        "outputs; a blank cell means the notebook did not print that value. B0/h",
+        "\"not fitted\" means they were held fixed, but their values were not printed.",
+        "Uncertainties are 1σ from `LeastSquaresFitter` (covariance scaled by χ²ν).",
+        "The CSV also has slopes, bias, BIC, the full CV budget and provenance",
+        "(notebook sha256 and commit, Hapke module path, cube path).",
+        "",
+        "## Fit parameters",
+        "",
+        *_table(rows, params),
+        "",
+        "## Fit quality, systematic floor and residual budget",
+        "",
+        *_table(rows, quality),
+        "",
+    ]
+    path.write_text("\n".join(text))
+
+
+def missing_report(rows: list[dict]) -> list[str]:
+    """Fields left blank, grouped per notebook: blank in all rows vs some rows."""
+    lines = []
+    by_nb: dict[str, list[dict]] = {}
+    for r in rows:
+        by_nb.setdefault(r["notebook"], []).append(r)
+    for nb, rs in by_nb.items():
+        cols = [c for c in COLUMNS if c not in PROVENANCE]
+        everywhere = [c for c in cols if all(not r.get(c) for r in rs)]
+        lines.append(f"{nb}: not printed in any output: {', '.join(everywhere) or '-'}")
+        for r in rs:
+            part = [c for c in cols if not r.get(c) and c not in everywhere]
+            if part:
+                lines.append(f"  {r['case']}/{r['weighting']}: also blank: "
+                             f"{', '.join(part)}")
+    return lines
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--notebooks", nargs="+", required=True, type=Path)
+    ap.add_argument("--dark-cut", required=True,
+                    help="label for the dark-pixel cut the cubes were built with, "
+                         "e.g. cos0.0156 (iof > 0.0156*cos i)")
+    ap.add_argument("--output", required=True, type=Path, help="CSV log (appended)")
+    ap.add_argument("--markdown", type=Path,
+                    help="Markdown table (default: --output with .md suffix)")
+    ap.add_argument("--replace", action="store_true",
+                    help="overwrite rows whose key already exists instead of skipping")
+    args = ap.parse_args(argv)
+
+    for p in args.notebooks:
+        if not p.is_file():
+            ap.error(f"notebook not found: {p}")
+    new, warnings = build_rows(args.notebooks, args.dark_cut)
+    existing, existing_cols = read_csv(args.output)
+    merged, added, skipped, replaced = merge(existing, new, args.replace)
+    write_csv(args.output, merged, existing_cols)
+    md = args.markdown or args.output.with_suffix(".md")
+    write_markdown(md, merged, args.output.name)
+
+    print(f"{args.output}: {added} rows added, {replaced} replaced, "
+          f"{len(skipped)} skipped as duplicates, {len(merged)} total; wrote {md}")
+    for k in skipped:
+        print(f"  duplicate key skipped (use --replace to overwrite): {k}")
+    for w in warnings:
+        print(f"WARNING: {w}")
+    print("\nValues not printed in the notebooks (left blank):")
+    for ln in missing_report(new):
+        print("  " + ln)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
