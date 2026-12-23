@@ -6,7 +6,10 @@ For each region in the run's metadata:
    re-binned with the golden cube's (alpha, i, e) bins. With the golden cube's minimum count
    applied, its bins must equal the ``*_v2_nocut`` cube's: same bin set, identical n_pixels,
    mean_iof equal to float rounding. Bins below the minimum count are listed separately
-   (they are present here and dropped from the cube by design).
+   (they are present here and dropped from the cube by design). First, the cube's
+   ``golden_build`` metadata must show the same inputs as the run (orientation CSV and image
+   list hashes, n_images, input dir, no dark/Li cut, bin width, region bounds); min_count is
+   taken from it. Any mismatch is printed and the script exits 1.
 2. Map summary: rows, pixels, median of the per-(cell, image) mean_ratio (unweighted and
    pixel-weighted), the global ratio sum(iof) / sum(model), NaN/inf counts, pixels excluded
    by the builder, surface coverage (cells, and area via cos(lat)), images per cell.
@@ -31,6 +34,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR.parent / "extract"))
@@ -47,7 +51,12 @@ def golden_check(bins: pd.DataFrame, golden: pd.DataFrame, min_count: int) -> di
     both = m[m["_merge"] == "both"]
     n = both["n_pixels_o"].astype(float)
     std_o = np.sqrt((both["sum_iof2"] - n * both["mean_iof_o"] ** 2) / (n - 1))
+
+    def maxabs(x) -> float:  # no common bin (wrong cube): NaN, not a crash
+        return float(np.max(np.abs(x))) if len(x) else float("nan")
+
     return {
+        "matched_bins": len(both),
         "golden_bins": len(golden), "our_bins_all": len(bins), "our_bins_kept": len(kept),
         "bins_only_golden": int((m["_merge"] == "left_only").sum()),
         "bins_only_ours": int((m["_merge"] == "right_only").sum()),
@@ -57,10 +66,28 @@ def golden_check(bins: pd.DataFrame, golden: pd.DataFrame, min_count: int) -> di
         "our_pixels_all_bins": int(bins["n_pixels"].sum()),
         "below_min_count_bins": len(small),
         "below_min_count_pixels": int(small["n_pixels"].sum()),
-        "max_rel_diff_mean_iof": float(np.max(np.abs(both["mean_iof_o"] / both["mean_iof_g"] - 1))),
-        "max_rel_diff_std_iof": float(np.max(np.abs(std_o / both["std_iof"] - 1))),
-        "pixel_weighted_mean_model_over_iof": float(both["sum_model"].sum() / both["sum_iof"].sum()),
+        "max_rel_diff_mean_iof": maxabs(both["mean_iof_o"] / both["mean_iof_g"] - 1),
+        "max_rel_diff_std_iof": maxabs(std_o / both["std_iof"] - 1),
+        "pixel_weighted_mean_model_over_iof": float(both["sum_model"].sum() / both["sum_iof"].sum())
+        if len(both) else float("nan"),
     }
+
+
+def provenance_mismatches(run: dict, region, golden_meta: dict) -> list[str]:
+    """Differences between the inputs of the golden cube and of the ratio-map run."""
+    checks = {
+        "orientation_csv_sha256": (golden_meta.get("orientation_csv_sha256"),
+                                   run["orientation_csv_sha256"]),
+        "image_ids_sha256": (golden_meta.get("image_ids_sha256"), run["image_ids_sha256"]),
+        "n_images": (golden_meta.get("n_images"), run["n_images"]),
+        "input_dir": (golden_meta.get("input_dir"), run["input_dir"]),
+        "min_iof_cos": (golden_meta.get("min_iof_cos"), run["min_iof_cos"]),
+        "li_cut_iof": (golden_meta.get("li_cut_iof"), None),
+        "bin_deg": (golden_meta.get("bin_deg"), run["bin_deg"]),
+        "incidence_max": (golden_meta.get("incidence_max"), region.incidence_max),
+        "emission_max": (golden_meta.get("emission_max"), region.emission_max),
+    }
+    return [f"{k}: golden {g!r} != run {r!r}" for k, (g, r) in checks.items() if g != r]
 
 
 def weighted_median(x: np.ndarray, w: np.ndarray) -> float:
@@ -147,7 +174,8 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(description="Validate build_ratio_map.py outputs")
     p.add_argument("--run-json", required=True, type=Path)
     p.add_argument("--golden-dir", required=True, type=Path)
-    p.add_argument("--min-count", type=int, default=bc.DEFAULT_MIN_COUNT)
+    p.add_argument("--min-count", type=int, default=None,
+                   help="Override the golden cube's min_count (default: from its metadata)")
     p.add_argument("--png-dir", type=Path, default=None, help="Write quick-look PNGs here")
     p.add_argument("--allow-login-node", action="store_true")
     args = p.parse_args(argv)
@@ -162,15 +190,26 @@ def main(argv=None) -> int:
               "git_commit": run["git_commit"], "regions": {}}
     if args.png_dir:
         args.png_dir.mkdir(parents=True, exist_ok=True)
+    n_mismatch = 0
     for r in regions:
         df = pd.read_parquet(paths[("map", r.name)])
         bins = pd.read_parquet(paths[("bins", r.name)])
-        golden = pd.read_parquet(args.golden_dir / r.golden_cube)
-        g = golden_check(bins, golden, args.min_count)
+        golden_path = args.golden_dir / r.golden_cube
+        golden = pd.read_parquet(golden_path)
+        golden_meta = json.loads(pq.read_schema(golden_path).metadata[b"golden_build"])
+        mism = provenance_mismatches(run, r, golden_meta)
+        n_mismatch += len(mism)
+        min_count = args.min_count if args.min_count is not None else golden_meta["min_count"]
+        g = golden_check(bins, golden, min_count)
         s, per_cell = map_summary(df, run["cell_deg"])
-        rep = {"golden": g, "map": s, "builder_totals": run["region_totals"][r.name]}
+        rep = {"golden_cube": str(golden_path), "provenance_mismatches": mism,
+               "min_count": min_count, "golden": g, "map": s,
+               "builder_totals": run["region_totals"][r.name]}
         report["regions"][r.name] = rep
         print(f"\n== {r.name}  (w={r.w}, g={r.g}, theta_bar={r.theta_bar} deg)")
+        print(f"  golden cube {golden_path} (min_count {min_count})")
+        for msg in mism:
+            print(f"  PROVENANCE MISMATCH {msg}")
         for k, v in {**g, **s, **rep["builder_totals"]}.items():
             if k != "where":
                 print(f"  {k:40s} {v}")
@@ -184,6 +223,10 @@ def main(argv=None) -> int:
                                                                        "_validation.json"))
     out.write_text(json.dumps(report, indent=2))
     print(f"\nwrote {out}")
+    if n_mismatch:
+        print(f"{n_mismatch} provenance mismatch(es) between run and golden cubes",
+              file=sys.stderr)
+        return 1
     return 0
 
 

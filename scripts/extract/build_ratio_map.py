@@ -39,7 +39,7 @@ goes into the top cell. ``--cell-deg`` must divide 180 exactly.
 
 Alongside each map:
 
-* ``..._bins<bin>deg.parquet``: the same pixels re-binned into the golden cube's
+* ``..._cell<deg>deg_bins<bin>deg.parquet``: the same pixels re-binned into the golden cube's
   (alpha, i, e) bins, with the binning SQL of ``binning_cubes.py`` (banker's rounding to bin
   centres), summed over all images, no minimum count applied. Columns alpha_grid, i_grid,
   e_grid, n_pixels, sum_iof, sum_iof2, sum_model, sum_ratio, mean_iof, mean_model. For
@@ -48,7 +48,8 @@ Alongside each map:
   the pixels used and the pixels excluded (non-finite or non-positive model, non-finite
   lat/lon).
 * ``..._run.json``: the build metadata (also stored in every parquet under the key
-  ``ratio_map_build``).
+  ``ratio_map_build``). Written last: a directory without it holds an incomplete run.
+  ``--overwrite`` deletes it first. Outputs of other region names are not touched.
 
 Coordinate frame (geometry_engine.py defaults, recorded in the metadata; not stored in the
 geometry files themselves): body-fixed ``IAU_VESTA`` from ``pck00010.tpc`` (BODY2000004 pole
@@ -202,8 +203,10 @@ def make_model(cfg: dict, region: Region) -> HapkeModel:
 
 
 def grid_shape(cell_deg: float) -> tuple[int, int]:
+    if not cell_deg > 0:
+        raise ValueError(f"cell_deg={cell_deg} must be > 0 and divide 180 exactly")
     nlat = round(180.0 / cell_deg)
-    if cell_deg <= 0 or abs(180.0 / cell_deg - nlat) > 1e-9:
+    if abs(180.0 / cell_deg - nlat) > 1e-9:
         raise ValueError(f"cell_deg={cell_deg} must divide 180 exactly")
     return nlat, 2 * nlat
 
@@ -326,14 +329,26 @@ def process_image(job: tuple) -> dict:
     regions: list[Region] = cfg["regions"]
     tbl = pq.read_table(path, columns=GEOMETRY_COLUMNS)
     ids = tbl.column("image_id").unique().to_pylist()
-    if ids != [image_id]:  # pixel/geometry rows must belong to the image we think they do
+    # Pixel/geometry rows must belong to the image we think they do. A 0-row file is an
+    # empty image (it contributes nothing, as in the golden builder), not an error.
+    if ids not in ([image_id], []):
         raise RuntimeError(f"{path}: image_id column {ids[:3]} != expected {image_id}")
     con = _connection()
     con.register("img", tbl)
     try:
-        sel = con.execute(selection_sql("img", regions, bin_deg)).fetchnumpy()
+        raw = con.execute(selection_sql("img", regions, bin_deg)).fetchnumpy()
     finally:
         con.unregister("img")
+    # fetchnumpy returns masked arrays where there are NULLs; np.asarray would drop the mask.
+    # NULL lat/lon -> NaN (counted as excluded below); a NULL anywhere else is an error
+    # (iof and the angles cannot be NULL after the WHERE clause).
+    sel = {}
+    for name, arr in raw.items():
+        if np.ma.isMaskedArray(arr) and np.ma.getmaskarray(arr).any():
+            if name not in ("latitude", "longitude"):
+                raise RuntimeError(f"{path}: NULL values in column {name}")
+            arr = arr.astype(np.float64).filled(np.nan)
+        sel[name] = np.ma.getdata(arr)
     stats = {"image_id": image_id, "n_rows_raw": tbl.num_rows, "n_union": len(sel["iof"])}
     out = {}
     for k, region in enumerate(regions):
@@ -380,7 +395,7 @@ def output_paths(output_dir: Path, geometry_dir: Path, regions: list[Region],
              "images_csv": output_dir / f"{stem}_cell{cell}deg_images.csv"}
     for r in regions:
         paths[("map", r.name)] = output_dir / f"{stem}_{r.name}_cell{cell}deg.parquet"
-        paths[("bins", r.name)] = output_dir / f"{stem}_{r.name}_bins{binw}deg.parquet"
+        paths[("bins", r.name)] = output_dir / f"{stem}_{r.name}_cell{cell}deg_bins{binw}deg.parquet"
     return paths
 
 
@@ -455,6 +470,10 @@ def main(argv=None) -> int:
         print("Output exists, not overwritten (use --overwrite):\n  " + "\n  ".join(existing),
               file=sys.stderr)
         return 3
+    # run.json is written last and marks a complete run. Remove the old one before anything
+    # else is replaced, so a run killed half-way leaves no run.json next to mixed outputs.
+    if args.overwrite:
+        paths["run_json"].unlink(missing_ok=True)
 
     ids = bg.select_images(csv_path, args.status)
     n_status = len(ids)
@@ -517,11 +536,17 @@ def main(argv=None) -> int:
         print("No input images.", file=sys.stderr)
         return 2
     stats_df = pd.DataFrame(stats)
+    model_dir = Path(hapke_module.__file__).resolve().parent
+    tracked = [Path(__file__).name, "build_golden_from_geometry.py", "binning_cubes.py",
+               str(args.config.resolve()), str(model_dir / "hapke.py"),
+               str(model_dir / "base.py"), str(model_dir.parent / "core" / "types.py")]
+    git_meta = bg.git_state(SCRIPT_DIR, tracked)
+    git_meta["git_dirty_checked_paths"] = tracked
+    if git_meta["git_script_dirty"] is None:  # e.g. a config outside the repo
+        print("WARNING: git dirty check failed for", tracked, file=sys.stderr)
     meta = {
         "builder": "scripts/extract/build_ratio_map.py",
-        **bg.git_state(SCRIPT_DIR, [Path(__file__).name, "build_golden_from_geometry.py",
-                                    "binning_cubes.py", str(args.config.resolve()),
-                                    str(Path(hapke_module.__file__).resolve())]),
+        **git_meta,
         "built_utc": datetime.now(UTC).isoformat(timespec="seconds"),
         "input_dir": str(geometry_dir),
         "orientation_csv": str(csv_path),
@@ -579,7 +604,9 @@ def main(argv=None) -> int:
     paths["images_csv"].with_name(paths["images_csv"].name + ".tmp").replace(paths["images_csv"])
     run = {**meta, "region_totals": region_summary, "elapsed_s": round(time.time() - t_start, 1),
            "workers": workers}
-    paths["run_json"].write_text(json.dumps(run, indent=2))
+    tmp_json = paths["run_json"].with_name(paths["run_json"].name + ".tmp")
+    tmp_json.write_text(json.dumps(run, indent=2))
+    tmp_json.replace(paths["run_json"])
     print(f"done in {time.time() - t_start:.0f} s, {len(used)} images", flush=True)
     return 0
 

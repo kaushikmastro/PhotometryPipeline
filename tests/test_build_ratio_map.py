@@ -219,6 +219,9 @@ def test_cell_indices_longitude_wrap_and_poles() -> None:
         rm.cell_indices([np.nan], [0.0], 1.0)
     with pytest.raises(ValueError):
         rm.grid_shape(7.0)  # does not divide 180
+    for bad in (0.0, -1.0):
+        with pytest.raises(ValueError):
+            rm.grid_shape(bad)
 
 
 def test_aggregate_cells_mean_and_sample_std() -> None:
@@ -483,3 +486,136 @@ def test_config_validation(tmp_path, mutate, match) -> None:
     else:
         with pytest.raises(ValueError, match=match):
             rm.load_config(p)
+
+
+# ---------------------------------------------------------------------------
+# review follow-ups: workers, exclusions, empty files, overwrite, validator
+# ---------------------------------------------------------------------------
+
+
+def test_two_workers_give_the_same_maps(tmp_path) -> None:
+    gdir, csv_path, out = _small_set(tmp_path)
+    assert _run(gdir, csv_path, out / "w1") == 0
+    assert rm.main(["--geometry-dir", str(gdir), "--orientation-csv", str(csv_path),
+                    "--output-dir", str(out / "w2"), "--workers", "2",
+                    "--allow-login-node"]) == 0
+    for r in REGIONS:
+        a = pd.read_parquet(_paths(gdir, out / "w1")[("map", r.name)])
+        b = pd.read_parquet(_paths(gdir, out / "w2")[("map", r.name)])
+        pd.testing.assert_frame_equal(a, b)
+
+
+def test_nan_and_null_latlon_are_excluded_and_counted(tmp_path) -> None:
+    import pyarrow as pa
+
+    region = REGIONS[-1]
+    rng = np.random.default_rng(8)
+    n = 400
+    inc, emi, pha = _geometry(n, rng)
+    lat, lon, _, _ = _latlon_in_cells(n, rng, 1.0)
+    lat = lat.astype(np.float32)
+    lat[:5] = np.nan                      # NaN, as the geometry engine writes
+    null_lon = np.zeros(n, bool)
+    null_lon[5:8] = True                  # NULL, which fetchnumpy returns masked
+    gdir, csv_path, out = _layout(tmp_path, {"IMG_N": "PASS"})
+    tbl = pa.table({
+        "image_id": ["IMG_N"] * n,
+        "iof": _truth_model(region, inc, emi, pha).astype(np.float32),
+        "incidence": inc, "emission": emi, "phase": pha, "latitude": lat,
+        "longitude": pa.array(lon, mask=null_lon),
+    })
+    pq.write_table(tbl, gdir / "IMG_N_geometry.parquet")
+    assert _run(gdir, csv_path, out) == 0
+    stats = pd.read_csv(_paths(gdir, out)["images_csv"]).iloc[0]
+    assert stats[f"n_bad_latlon_{region.name}"] == 8
+    assert stats[f"n_{region.name}"] == n - 8
+    df = pd.read_parquet(_paths(gdir, out)[("map", region.name)])
+    assert df["n_pixels"].sum() == n - 8
+    assert np.max(np.abs(df["mean_ratio"] - 1)) < RATIO_TOL
+
+
+def test_zero_row_file_is_an_empty_image(tmp_path) -> None:
+    gdir, csv_path, out = _small_set(tmp_path, ids=("IMG_A", "IMG_E"))
+    pd.read_parquet(gdir / "IMG_A_geometry.parquet").iloc[:0].to_parquet(
+        gdir / "IMG_E_geometry.parquet", index=False)
+    assert _run(gdir, csv_path, out) == 0
+    stats = pd.read_csv(_paths(gdir, out)["images_csv"]).set_index("image_id")
+    assert stats.loc["IMG_E", "n_rows_raw"] == 0
+    assert (stats.loc["IMG_E", [f"n_{r.name}" for r in REGIONS]] == 0).all()
+
+
+def test_failed_overwrite_leaves_no_run_json(tmp_path) -> None:
+    gdir, csv_path, out = _small_set(tmp_path)
+    assert _run(gdir, csv_path, out) == 0
+    run_json = _paths(gdir, out)["run_json"]
+    assert run_json.exists()
+    df = pd.read_parquet(gdir / "IMG_C_geometry.parquet")
+    df["image_id"] = "IMG_WRONG"
+    df.to_parquet(gdir / "IMG_C_geometry.parquet", index=False)
+    with pytest.raises(RuntimeError):
+        _run(gdir, csv_path, out, "--overwrite")
+    assert not run_json.exists()  # the old run.json must not vouch for these outputs
+
+
+def _load_validator():
+    path = PROJECT_ROOT / "scripts" / "diagnostics" / "validate_ratio_map.py"
+    spec = importlib.util.spec_from_file_location("validate_ratio_map", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["validate_ratio_map"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_validator_matches_golden_builder_and_flags_other_inputs(tmp_path) -> None:
+    vr = _load_validator()
+    rng = np.random.default_rng(21)
+    gdir, csv_path, out = _layout(tmp_path, {"IMG_A": "PASS", "IMG_B": "PASS"})
+    for image_id in ("IMG_A", "IMG_B"):
+        inc, emi, pha = _geometry(8000, rng, 85.0, 85.0)
+        lat, lon, _, _ = _latlon_in_cells(8000, rng, 1.0)
+        iof = _truth_model(REGIONS[0], inc, emi, pha) * rng.uniform(0.8, 1.2, 8000)
+        _write_image(gdir, image_id, iof, inc, emi, pha, lat, lon)
+    assert _run(gdir, csv_path, out) == 0
+    run_json = _paths(gdir, out)["run_json"]
+
+    def build_cubes(golden_dir, *extra):
+        golden_dir.mkdir()
+        for r in REGIONS:
+            assert bg.main(["--geometry-dir", str(gdir), "--orientation-csv", str(csv_path),
+                            "--output", str(golden_dir / r.golden_cube), "--min-iof-cos", "0",
+                            "--incidence", f"{r.incidence_max:g}",
+                            "--emission", f"{r.emission_max:g}", "--allow-login-node",
+                            "--threads", "1", "--memory", "1GB", *extra]) == 0
+
+    build_cubes(tmp_path / "golden")
+    assert vr.main(["--run-json", str(run_json), "--golden-dir", str(tmp_path / "golden"),
+                    "--allow-login-node"]) == 0
+    rep = json.loads(run_json.with_name(run_json.name.replace("_run.json",
+                                                              "_validation.json")).read_text())
+    for r in REGIONS:
+        g = rep["regions"][r.name]["golden"]
+        assert rep["regions"][r.name]["provenance_mismatches"] == []
+        assert g["matched_bins"] == g["golden_bins"] > 0
+        assert g["bins_only_golden"] == g["bins_only_ours"] == g["n_pixels_mismatch_bins"] == 0
+        assert g["max_rel_diff_mean_iof"] < 1e-12
+
+    # a cube built with the dark cut on: other inputs, so the validator must fail loudly
+    build_cubes(tmp_path / "golden_cut", "--min-iof-cos", "0.0156")
+    assert vr.main(["--run-json", str(run_json), "--golden-dir", str(tmp_path / "golden_cut"),
+                    "--allow-login-node"]) == 1
+    rep = json.loads(run_json.with_name(run_json.name.replace("_run.json",
+                                                              "_validation.json")).read_text())
+    assert any("min_iof_cos" in m for m in rep["regions"]["i50_e50"]["provenance_mismatches"])
+
+
+def test_golden_check_with_no_common_bins_reports_nan() -> None:
+    vr = _load_validator()
+    ours = pd.DataFrame({"alpha_grid": [10.0], "i_grid": [20.0], "e_grid": [30.0],
+                         "n_pixels": [50], "sum_iof": [5.0], "sum_iof2": [0.6],
+                         "sum_model": [5.0], "sum_ratio": [50.0], "mean_iof": [0.1],
+                         "mean_model": [0.1]})
+    golden = pd.DataFrame({"alpha_grid": [15.0], "i_grid": [20.0], "e_grid": [30.0],
+                           "n_pixels": [50], "mean_iof": [0.1], "std_iof": [0.01]})
+    g = vr.golden_check(ours, golden, 10)
+    assert g["matched_bins"] == 0 and np.isnan(g["max_rel_diff_mean_iof"])
+    assert g["bins_only_golden"] == g["bins_only_ours"] == 1
