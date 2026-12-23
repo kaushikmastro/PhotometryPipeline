@@ -136,6 +136,11 @@ losing lit-mask IoU). `pytest --run-slow tests/test_geometry_engine.py -k orient
 pins the three controls (Survey on the v2 product, HAMO/LAMO on the v1 products; roots
 overridable with `GEOMETRY_V2_ROOT` / `GEOMETRY_V1_ROOT`).
 
+**Pole / registration check (Dec 2026): STOP.** Survey v2 interior topography sits ~12 km
+(median 47 px) from where the geometry puts it; a common rotation matches the Dawn revised
+pole tilt. Not yet confirmed by a re-trace. Details under "Survey v2: frame, version
+letters, ratio maps, pole check" below.
+
 ## CRITICAL: Hapke macroscopic-roughness bug (Oct 2026)
 
 **`HapkeModel` with `enable_roughness=True` did not implement Hapke (2012) ch. 12
@@ -651,7 +656,8 @@ KNOWN GAP (Aug 7 2026): data/dtm/DTM_VESTA_93M.TIF is 0 bytes (broken/empty
 [x] Survey/LAMO all-letter (F1C-F1I) geometry grind — COMPLETE (Jul 29 2026)
     Mirrors the completed HAMO all-letter grind above: F1B baselines for
     Survey (845 images) and LAMO (4,349 images) are already complete, so
-    this grinds the remaining non-F1B filter letters (F1C through F1I)
+    this grinds the remaining non-F1B version letters (F1C through F1I;
+    the letter is the product version, not a filter -- see "Survey v2" below)
     into the SAME committed directories
     (geometry/dsk256/survey/ and .../lamo/), same pattern
     as HAMO's F1B + F1B-F1G coexisting in geometry/dsk256/hamo/.
@@ -804,6 +810,73 @@ f_solar: 892.0 W/m²
   Physical check: 892/1361 = 65.5% of solar constant ✓
   Primary source: Sierks et al. 2011 (F_solar not directly
   tabulated for F1 broadband; derived via spectral integration)
+
+## Survey v2: frame, version letters, ratio maps, pole check (Dec 2026)
+
+**Frame.** All geometry is in `IAU_VESTA` from `pck00010.tpc` (pole RA 305.8, Dec 41.4,
+W = 292 + 1617.332776 d; the only Vesta PCK in `dawn_dynamic.tm`); the DSK
+`vesta_gaskell_256_110825.bds` segments are labelled `IAU_VESTA` too. `latitude`/`longitude`
+come from `spiceypy.reclat` of the sincpt point: planetocentric latitude, east-positive
+longitude, stored in (-180, 180]; the ratio maps wrap it to [0, 360). This is not the Dawn
+"Claudia" system: approx. Claudia lon = our lon - 150 deg (derived, good to a few deg; the
+poles differ too). The Dawn-revised pole is in `data/dtm/dawn_vesta_SPG20160901.tpc`
+(RA 309.0319, Dec 42.2228, W = 285.39 + 1617.3329428 d), 2.55 deg from ours; it is not loaded.
+
+**Version letters.** In `FC21B<num>_<yyDDDhhmmss>F1<L>`, F1 = filter 1 (clear,
+`FILTER_NUMBER = "1"`); the last letter is the product version (`PRODUCT_VERSION_ID`,
+FC SIS 5.5.3), not a filter. Survey v2 uses every letter whose image PASSes the orientation
+check: 1,094 images = 791 F1B, 163 F1C, 72 F1D, 68 F1F (the `*_v2*` golden cubes, the
+nocut fits and the ratio maps all use this set). No image number or timestamp occurs under
+two letters (checked over the 1,094 PASS and all 1,124 raw Survey images).
+The older "F1B only" rule in the Survey/LAMO all-letter grind notes below predates the
+mirror bug (Jul 2026); it protected the committed F1B input set. Left as is.
+
+**Ratio maps** (`scripts/extract/build_ratio_map.py`, PR #29, run at `1a18c29`, job
+27097191). Per-pixel I/F / Hapke(i, e, alpha) with the fixed Case 1 floor nocut parameters
+of `scripts/extract/config/ratio_map_case1_floor_nocut.json` (one set per region
+i,e < 50/60/70/80), golden-cube pixel selection (`pixel_filter_sql`, I/F > 0, no dark cut),
+aggregated per (1-deg lat cell, 1-deg lon cell, image). Output
+`/scratch/kaushim07/vesta_data/ratio_maps/ratio_map_survey_gaskell_dsk256_110825_v2_<region>_cell1deg.parquet`,
+columns lat, lon, image_id, n_pixels, sum_iof, sum_model, mean_ratio, std_ratio,
+mean_incidence, mean_emission, mean_phase (+ `_bins5deg` validation files, `_images.csv`,
+`_run.json`). Validation (`scripts/diagnostics/validate_ratio_map.py`): re-binned to 5-deg
+(alpha, i, e) the pixels reproduce the `_v2_nocut` golden cubes exactly in all four regions
+(same bins, same n_pixels, mean I/F to 2e-16). Sum(I/F)/Sum(model) = 1.006 / 1.009 / 1.012 /
+1.021 for i,e < 50 / 60 / 70 / 80.
+
+**Pole / registration check** (`scripts/diagnostics/check_registration.py`, run at `ea1bf0c`,
+job 27098060; tests `tests/test_check_registration.py`). Verdict by the rules fixed in advance:
+**STOP: Survey v2 interior topography is misregistered by ~12 km.**
+- Method: 28 PASS images (fixed seed, spread over letter, limb, sub-s/c lon, date, phase). Per
+  image: model image from the parquet's i, e, alpha and the i,e<80 nocut Case 1 parameters vs
+  the raw image (same pixels, corr >= 0.999); band-pass, masked NCC over +-80 px, sub-pixel
+  peak; accepted if peak >= 0.20 and distinct >= 1.25. Limb: edge offsets along lit-limb
+  normals (translation + radial term). One rotation omega, constant in J2000, fitted to all
+  images (+ a common camera-frame offset); significant = F-test p < 0.01 and >= 1 px rms.
+- Numbers: 12/28 interior matches accepted; median |shift| **47.3 px = 12.2 km** (27-54 px),
+  mostly towards -row; strongest FC21B0006525/6517/5087 (peak 0.60-0.73), visible by eye in
+  the plots. Rotation |omega| = 3.68 deg, p = 5e-11, explains 93 % of the shift variance,
+  offset (1.2, 2.7) px. Its pole tilt: east 2.31 +- 0.27, north 1.36 +- 0.28 deg (2.68 deg); the
+  Dawn revised pole (`dawn_vesta_SPG20160901.tpc`) predicts 2.39, 0.87 deg (2.55 deg): 2.0 sigma
+  from the prediction, 8.7 sigma from zero. Spin about the pole +2.52 +- 0.20 deg (the SPG
+  PCK's prime meridian would give -3.75 deg: the DSK's longitude zero matches neither PCK).
+- Reading (not yet tested): the 110825 Gaskell DSK seems to be built in a frame with about
+  the Dawn revised pole, while we orient it with pck00010.
+- Limitations: only 1 image has an accepted limb, so the interior-minus-limb (pointing-free)
+  fit was impossible (needs >= 8); pointing vs frame rests on the inertial-rotation fit with
+  the offset term and on the limb lying on the model limb in the plots. Interior-only data
+  separate a boresight bias from a rotation only through the spread of view orientations
+  (offset sigma ~1 px). km are sky-plane (range x IFOV). Limb locator bias <= 0.15 px for a
+  realistic profile mismatch, ~0.6 px for a 50 % mismatch on a half arc.
+- Proposed test (NOT run): re-trace FC21B0005087, 0006517, 0006525, 0006713, 0004223 into a
+  new scratch dir with (a) pck00010 with POLE_RA/DEC = 309.0319/42.2228, (b) the full SPG
+  PCK; rerun the check on them (`--images ... --geometry-dir <dir>`). Pass = median <= 3 px
+  and no significant rotation. Until then per-pixel Survey v2 positions (ratio maps, any
+  per-pixel map) carry ~12 km errors; the effect on binned fits is not measured.
+- Running it: stage the inputs to node-local disk first (Lustre stalls; see
+  `.tmp/pole_check/run_staged.sh`, not tracked), then `python
+  scripts/diagnostics/check_registration.py --reuse-catalog --geometry-dir <staged>
+  --raw-dir <staged>` via sbatch. Outputs in `outputs/pole_check/` (not committed).
 
 ## Salvaged from ARCHITECTURE_DECISIONS.md / SPICE_FIX_SUMMARY.md (both deleted)
 
