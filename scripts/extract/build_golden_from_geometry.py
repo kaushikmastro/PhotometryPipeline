@@ -151,7 +151,9 @@ def sha256_ids(ids: list[str]) -> str:
     return hashlib.sha256("\n".join(sorted(ids)).encode()).hexdigest()
 
 
-def git_state(repo_dir: Path) -> dict:
+def git_state(repo_dir: Path, paths: list[str] | None = None) -> dict:
+    """HEAD commit and whether ``paths`` (relative to ``repo_dir``; default: this script and
+    binning_cubes.py) have uncommitted changes."""
     def run(*cmd: str) -> str | None:
         try:
             r = subprocess.run(["git", "-C", str(repo_dir), *cmd], capture_output=True,
@@ -161,8 +163,9 @@ def git_state(repo_dir: Path) -> dict:
             return None
 
     commit = run("rev-parse", "HEAD")
-    script_dirty = run("status", "--porcelain", "--", Path(__file__).name,
-                       "binning_cubes.py")
+    if paths is None:
+        paths = [Path(__file__).name, "binning_cubes.py"]
+    script_dirty = run("status", "--porcelain", "--", *paths)
     return {"git_commit": commit,
             "git_script_dirty": None if script_dirty is None else bool(script_dirty)}
 

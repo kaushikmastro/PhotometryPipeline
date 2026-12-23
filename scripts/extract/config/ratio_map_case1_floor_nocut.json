@@ -1,0 +1,27 @@
+{
+  "description": "Fixed Hapke parameters for build_ratio_map.py: Case 1 (w, g, theta_bar free; B0, h fixed), systematic-floor weighting, no dark cut, fitted on the *_v2_nocut Survey golden cubes. No refitting is done with these.",
+  "source": "results/hapke_case_regions.csv, rows notebooks/hapke_region_{50,60,70,80}.ipynb, case1, floor, nocut (harvested 2026-12-21)",
+  "model": {
+    "class": "photometry.models.hapke.HapkeModel",
+    "enable_shoe": true,
+    "enable_roughness": true,
+    "isotropic_h": false
+  },
+  "fixed_parameters": {"B0": 1.03, "h": 0.04},
+  "units": {"theta_bar": "deg", "w": "1", "g": "1", "B0": "1", "h": "1",
+            "note": "HapkeModel takes theta_bar in degrees and the angles (incidence, emission, phase) in radians"},
+  "regions": [
+    {"name": "i50_e50", "incidence_max": 50, "emission_max": 50,
+     "w": 0.523094, "g": -0.289573, "theta_bar": 24.334434,
+     "golden_cube": "survey_binned_gaskell_dsk256_110825_i50_e50_v2_nocut.parquet"},
+    {"name": "i60_e60", "incidence_max": 60, "emission_max": 60,
+     "w": 0.519024, "g": -0.290997, "theta_bar": 22.051204,
+     "golden_cube": "survey_binned_gaskell_dsk256_110825_i60_e60_v2_nocut.parquet"},
+    {"name": "i70_e70", "incidence_max": 70, "emission_max": 70,
+     "w": 0.516019, "g": -0.292253, "theta_bar": 20.887065,
+     "golden_cube": "survey_binned_gaskell_dsk256_110825_i70_e70_v2_nocut.parquet"},
+    {"name": "i80_e80", "incidence_max": 80, "emission_max": 80,
+     "w": 0.509714, "g": -0.296526, "theta_bar": 19.922427,
+     "golden_cube": "survey_binned_gaskell_dsk256_110825_i80_e80_v2_nocut.parquet"}
+  ]
+}
