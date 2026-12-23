@@ -9,6 +9,7 @@ exact (non-linear) pinhole projection, whereas the script uses linearised Jacobi
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 from pathlib import Path
 
@@ -336,8 +337,13 @@ def test_random_pointing_not_reported_as_pole_error():
 def test_differential_fit_cancels_large_pointing_errors():
     E = _iau_matrix(*POLE_REV) @ _iau_matrix(*POLE_OURS).T
     y, A, yl, Al = _synthetic_images(12, E, seed=2, pointing_px=20.0)
-    fit = cr.fit_rotation(y - yl, A - Al, n_boot=100)
+    fit = cr.fit_rotation(y - yl, A - Al, n_boot=100, offset=False)
     assert np.allclose(fit["omega_rad"], Rotation.from_matrix(E).as_rotvec(), atol=np.deg2rad(0.05))
+    # the offset variant (reported only): the tilt stays within ~0.05 deg, the spin trades
+    # against an x offset for these views
+    pc = cr.pole_comparison(cr.fit_rotation(y - yl, A - Al, n_boot=0), POLE_OURS, POLE_REV)
+    assert np.allclose(pc["fit_pole_shift_east_north_deg"],
+                       pc["expected_pole_shift_east_north_deg"], atol=0.1)
 
 
 # ----------------------------------------------------------------------------------------
@@ -349,11 +355,14 @@ def _fit(sig):
 
 
 def test_decide_rules():
-    assert cr.decide(np.full(5, 0.5), {"i": _fit(False)})["verdict"] == "inconclusive"
-    assert cr.decide(np.full(12, 0.5), {"i": _fit(False)})["verdict"] == "pole fine"
-    assert cr.decide(np.full(12, 2.0), {"i": _fit(False)})["verdict"].startswith("fine for 1-deg")
-    assert cr.decide(np.full(12, 4.0), {"i": _fit(False)})["verdict"] == "STOP"
-    assert cr.decide(np.full(12, 0.5), {"i": _fit(False), "d": _fit(True)})["verdict"] == "STOP"
+    assert cr.decide(np.full(5, 0.5), {"interior": _fit(False)})["verdict"] == "inconclusive"
+    assert cr.decide(np.full(12, 0.5), {"interior": _fit(False)})["verdict"] == "pole fine"
+    assert cr.decide(np.full(12, 2.0), {"interior": _fit(False)})["verdict"].startswith("fine for 1-deg")
+    assert cr.decide(np.full(12, 4.0), {"interior": _fit(False)})["verdict"] == "STOP"
+    assert cr.decide(np.full(12, 0.5), {"interior": _fit(False), "differential": _fit(True)})["verdict"] == "STOP"
+    # the reported-only sensitivity fit does not enter the verdict
+    assert cr.decide(np.full(12, 0.5), {"interior": _fit(False), "differential": _fit(False),
+                                        "differential_with_offset": _fit(True)})["verdict"] == "pole fine"
     tiny = {"status": "ok", "p_value_F": 1e-9, "rms_rotation_px": 0.2}
     assert not cr.rotation_significant(tiny)
 
@@ -385,7 +394,8 @@ def test_read_pck_pole(tmp_path):
     assert cr.read_pck_pole(p) == (309.0319, 42.2228)
 
 
-def test_silhouette_jacobian_matches_exact_ellipsoid_support():
+@pytest.mark.parametrize("sign", [1.0, -1.0])
+def test_silhouette_jacobian_matches_exact_ellipsoid_support(sign):
     """Triaxial ellipsoid, distant camera: the predicted limb shift equals the least-squares
     shift of the exact support-function change under a finite rotation. The limb points
     given to the code sit 20 km too deep along the line of sight (as a pixel centre inside
@@ -399,23 +409,210 @@ def test_silhouette_jacobian_matches_exact_ellipsoid_support():
     c_cam = np.array([0.0, 0.0, D])
     phi = np.deg2rad(np.arange(0, 200, 2.0))
     n3 = np.stack([np.cos(phi), np.sin(phi), np.zeros_like(phi)], -1)
-    n_col, n_row = n3[:, 0], -n3[:, 1]              # sign = +1: x -> +col, y -> -row
+    n_col, n_row = sign * n3[:, 0], -n3[:, 1]       # x -> sign*col, y -> -row
     omega = np.deg2rad([0.8, -1.4, 1.1])
 
     def support(Bm):
         nb = (n3 @ C) @ Bm.T                        # cam -> J2000 -> body
         return np.sqrt(np.sum(nb ** 2 * A2, axis=1))
 
-    Bw = B @ Rotation.from_rotvec(omega).as_matrix().T
-    off = (support(Bw) - support(B)) / (D * ifov)  # px, along the image normal
+    # central difference: the derivative the linear L must reproduce, free of the second-order
+    # term (~theta^2 R / 2 ~ 0.15 px at this omega) a one-sided finite rotation would carry
+    Bp = B @ Rotation.from_rotvec(omega).as_matrix().T
+    Bm = B @ Rotation.from_rotvec(-omega).as_matrix().T
+    off = (support(Bp) - support(Bm)) / 2 / (D * ifov)   # px, along the image normal
     Nv = np.stack([n_col, n_row], -1)
-    exact = np.linalg.lstsq(Nv, off, rcond=None)[0]
+    # same estimator as measure_limb_shift: translation plus a radial term
+    exact = np.linalg.lstsq(np.hstack([Nv, np.ones((len(Nv), 1))]), off, rcond=None)[0][:2]
     nb = n3 @ R_cb.T
     pstar = (nb * A2 / np.sqrt(np.sum(nb ** 2 * A2, axis=1, keepdims=True))) @ R_cb
     P = c_cam + pstar + np.array([0.0, 0.0, 20.0])
-    L = cr.silhouette_jacobian(P, c_cam, C, n_col, n_row, (ifov, ifov), 1.0,
+    L = cr.silhouette_jacobian(P, c_cam, C, n_col, n_row, (ifov, ifov), sign,
                                radii=radii, R_cam_to_body=R_cb)
     assert np.hypot(*exact) > 0.3                   # the ellipsoid limb really moves
     assert L @ omega == pytest.approx(exact, abs=0.03 * np.hypot(*exact) + 0.01)
-    sphere = cr.silhouette_jacobian(P, c_cam, C, n_col, n_row, (ifov, ifov), 1.0)
+    sphere = cr.silhouette_jacobian(P, c_cam, C, n_col, n_row, (ifov, ifov), sign)
     assert np.hypot(*(sphere @ omega - exact)) > 0.1   # the depth term matters
+
+
+def test_constant_pointing_bias_not_reported_as_pole_error():
+    """A boresight bias is constant in the camera frame. Without the common-offset term it
+    leaks into omega (the reviewer's experiment: 50/50 'significant' at 2 px); with it, the
+    false-positive rate stays nominal and the offset is recovered."""
+    bias = np.array([2.0, -1.0])
+    leaks = hits = 0
+    z = []
+    for s in range(100):
+        y, A, _, _ = _synthetic_images(24, np.eye(3), seed=500 + s, pointing_px=1.0)
+        leaks += cr.rotation_significant(cr.fit_rotation(y + bias, A, n_boot=0, offset=False))
+        fit = cr.fit_rotation(y + bias, A, n_boot=0)
+        hits += cr.rotation_significant(fit)
+        z.append((np.array(fit["offset_px"]) - bias) / np.array(fit["offset_sigma_px"]))
+    assert leaks >= 50                      # the term is needed
+    assert hits <= 5
+    # the offset is recovered within its own uncertainty. That uncertainty is large (~1.1 px
+    # for 24 images at 1 px noise): a rotation about an axis across the line of sight moves
+    # the near side almost uniformly, so interior-only data separate a boresight bias from
+    # a rotation only through the spread of view orientations (the limb breaks this).
+    z = np.abs(np.array(z))
+    assert np.mean(z < 3) >= 0.95 and np.median(z) < 1.0
+
+
+def test_pole_error_recovered_with_offset_and_bias():
+    E = _iau_matrix(*POLE_REV) @ _iau_matrix(*POLE_OURS).T
+    y, A, _, _ = _synthetic_images(24, E, seed=3, pointing_px=1.0)
+    fit = cr.fit_rotation(y + np.array([3.0, 2.0]), A, n_boot=100)
+    assert cr.rotation_significant(fit)
+    pc = cr.pole_comparison(fit, POLE_OURS, POLE_REV)
+    assert np.allclose(pc["fit_pole_shift_east_north_deg"],
+                       pc["expected_pole_shift_east_north_deg"], atol=0.15)
+
+
+def test_results_csv_round_trip(tmp_path):
+    A = np.array([[1.5, np.nan, -2.0], [0.0, 3.25, 1e-9]])
+    df = pd.DataFrame({"A_int": [json.dumps(A.tolist())], "A_limb": [str(A.tolist())],
+                       "interior_good": [True], "limb_good": ["False"]})
+    df.to_csv(tmp_path / "results.csv", index=False)
+    back = cr.load_results(tmp_path / "results.csv")
+    np.testing.assert_array_equal(back.A_int[0], A)
+    np.testing.assert_array_equal(back.A_limb[0], A)
+    assert back.interior_good[0] and not back.limb_good[0]
+    # the writer used by the run (NaN in a Jacobian survives the round trip)
+    w = pd.DataFrame({"A_int": [A], "A_limb": [A], "interior_good": [True], "limb_good": [False]})
+    cr._write_results(w, tmp_path / "w.csv")
+    np.testing.assert_array_equal(cr.load_results(tmp_path / "w.csv").A_int[0], A)
+
+
+# ----------------------------------------------------------------------------------------
+# 6. Tests added after the review (each closes a surviving mutant or a finding)
+# ----------------------------------------------------------------------------------------
+
+def test_masked_ncc_padding_no_wraparound():
+    """Overlap at shift (dy, dx) of two full n x n masks is (n-|dy|)(n-|dx|); a circular
+    (unpadded) correlation would count wrapped pixels and give n^2."""
+    n, S = 120, 30
+    full = np.ones((n, n), bool)
+    _, ov = cr.masked_ncc(np.zeros((n, n)), full, np.zeros((n, n)), full, max_shift=S)
+    for dy, dx in [(0, 0), (S, -S), (-17, 25), (S, 0)]:
+        assert ov[S + dy, S + dx] == (n - abs(dy)) * (n - abs(dx))
+
+
+def test_frame_filling_large_shift():
+    n = 400
+    tex = _texture(n, seed=8)
+    meas = ndimage.shift(tex, (-38.0, 61.0), order=3, mode="reflect")
+    full = np.zeros((n, n), bool)
+    full[5:-5, 5:-5] = True
+    q = cr.measure_interior_shift(tex, full, meas, full)
+    assert q["dx"] == pytest.approx(61.0, abs=0.15) and q["dy"] == pytest.approx(-38.0, abs=0.15)
+
+
+def test_edge_position_analytic():
+    """Linear ramp from 1 to 0 between t = e - 0.5 and e + 0.5: the 50 % crossing is e."""
+    t = np.arange(-40, 40.001, 0.25)
+    for e in (2.3, -7.61, 13.05):
+        p = np.clip(0.5 - (t - e), 0.0, 1.0)
+        assert cr.edge_position(p, t) == pytest.approx(e, abs=1e-9)
+    assert np.isnan(cr.edge_position(np.ones_like(t), t))          # no sky
+    assert np.isnan(cr.edge_position(np.zeros_like(t), t))         # no body
+
+
+def test_limb_blur_and_profile_bias_go_to_radial_term():
+    """Half-lit limb, measured = model blurred (sigma 1.5 px, about the FC PSF) and 20 % darker
+    at the limb than the model, no shift: the radial term takes the edge-locator bias and the
+    translation stays below 0.15 px (fixed before running; a half arc leaves radial and
+    translation partly degenerate. A 50 % limb mismatch leaves ~0.6 px: a stated limit)."""
+    img, body, inc, emi = _limb_scene()
+    yy, xx = np.indices(img.shape)
+    rho = np.hypot(yy - 250.0, xx - 250.0) / 140
+    meas = ndimage.gaussian_filter(img * (1 - 0.2 * rho ** 4), 1.5)
+    inc = inc.copy()
+    inc[:, :250] = 95.0                                           # right half lit only
+    res = cr.measure_limb_shift(img, meas, cr.limb_points(body, inc, emi))
+    assert res["good"], res["reject_reason"]
+    assert abs(res["radial"]) > 0.2                               # there is a bias to absorb
+    assert abs(res["dx"]) < 0.15 and abs(res["dy"]) < 0.15
+
+
+@pytest.mark.parametrize("field,value,ok", [
+    ("peak", 0.19, False), ("peak", 0.21, True), ("distinct", 1.2, False),
+    ("distinct", 1.3, True), ("overlap", 19999, False), ("edge_distance", 1, False)])
+def test_accept_interior_each_rule(field, value, ok):
+    q = {"peak": 0.5, "distinct": 2.0, "overlap": 50000, "edge_distance": 30}
+    q[field] = value
+    assert cr.accept_interior(q)[0] is ok
+
+
+def test_decide_boundaries():
+    no = {"interior": _fit(False)}
+    assert cr.decide(np.full(12, 1.0), no)["verdict"] == "pole fine"
+    assert cr.decide(np.full(12, 1.01), no)["verdict"].startswith("fine for 1-deg")
+    assert cr.decide(np.full(12, 3.0), no)["verdict"].startswith("fine for 1-deg")
+    assert cr.decide(np.full(12, 3.01), no)["verdict"] == "STOP"
+    assert cr.decide(np.full(10, 0.5), no)["verdict"] == "pole fine"   # 10 is enough
+    assert cr.decide(np.r_[np.full(9, 0.5), np.nan], no)["verdict"] == "inconclusive"
+
+
+def test_f_test_is_calibrated():
+    """Under the null (random pointing, constant bias, no rotation) the p-values are
+    uniform: ~10 % below 0.1. A wrong dof or s^2 from the data would shift this."""
+    p = []
+    for s in range(300):
+        y, A, _, _ = _synthetic_images(20, np.eye(3), seed=2000 + s, pointing_px=2.0)
+        p.append(cr.fit_rotation(y + np.array([1.0, 0.5]), A, n_boot=0)["p_value_F"])
+    frac = np.mean(np.array(p) < 0.1)
+    assert 0.06 <= frac <= 0.145          # binomial 300 x 0.1: sigma 0.017, ~2.5 sigma band
+
+
+def test_expected_pole_shift_pinned():
+    """Independent spherical trig: revised minus ours, east = cos(d2) sin(a2 - a1),
+    north = sin(d2) cos(d1) - cos(d2) sin(d1) cos(a2 - a1) (tangent plane at our pole)."""
+    a1, d1 = np.radians(POLE_OURS)
+    a2, d2 = np.radians(POLE_REV)
+    east = np.degrees(np.cos(d2) * np.sin(a2 - a1))
+    north = np.degrees(np.sin(d2) * np.cos(d1) - np.cos(d2) * np.sin(d1) * np.cos(a2 - a1))
+    fit = {"omega_rad": [0.0, 0.0, 0.0], "cov_rad2": (np.eye(3) * 1e-6).tolist()}
+    pc = cr.pole_comparison(fit, POLE_OURS, POLE_REV)
+    assert pc["expected_pole_shift_east_north_deg"] == pytest.approx([east, north], abs=1e-9)
+    assert east == pytest.approx(2.392, abs=0.001) and north == pytest.approx(0.867, abs=0.001)
+
+
+def test_summarise_fits_differential_uses_interior_minus_limb():
+    rng = np.random.default_rng(4)
+    n = 12
+    omega = np.deg2rad([0.5, -1.0, 0.7])
+    A_int = rng.normal(0, 400, (n, 2, 3))
+    A_limb = rng.normal(0, 100, (n, 2, 3))
+    point = rng.normal(0, 15, (n, 2))
+    yi = A_int @ omega + point
+    yl = A_limb @ omega + point
+    df = pd.DataFrame({"dx_px": yi[:, 0], "dy_px": yi[:, 1], "limb_dx_px": yl[:, 0],
+                       "limb_dy_px": yl[:, 1], "interior_good": True, "limb_good": True,
+                       "A_int": list(A_int), "A_limb": list(A_limb)})
+    fits = cr.summarise_fits(df, POLE_OURS, POLE_REV, expected_omega=omega)
+    assert np.allclose(fits["differential"]["omega_rad"], omega, atol=1e-9)
+    assert fits["differential"]["expected_full_rotation_rms_px"] == pytest.approx(
+        fits["differential"]["rms_rotation_px"], rel=1e-6)
+
+
+def test_read_pck_orientation_and_expected_rotation(tmp_path):
+    p = tmp_path / "x.tpc"
+    p.write_text("\\begindata\n BODY2000004_POLE_RA = ( 309.0319 0.0 0.0 )\n"
+                 " BODY2000004_POLE_DEC = ( 42.2228 0.0 0.0 )\n"
+                 " BODY2000004_PM = ( 285.39 1617.3329428 0.0 )\n"
+                 " BODY2000004_PM_EXTRA = ( 1.0 )\n\\begintext\n")
+    rev = cr.read_pck_orientation(p)
+    assert rev == {"ra": 309.0319, "dec": 42.2228, "w0": 285.39, "wdot": 1617.3329428}
+    ours = {"ra": 305.8, "dec": 41.4, "w0": 292.0, "wdot": 1617.332776}
+    rv = cr.expected_rotation(ours, rev, 4240.0)
+    # the rotation carries our pole onto the revised one exactly
+    pole = Rotation.from_rotvec(rv).apply(cr.radec_unit(305.8, 41.4))
+    assert pole == pytest.approx(cr.radec_unit(309.0319, 42.2228), abs=1e-12)
+    assert np.allclose(cr.expected_rotation(ours, ours, 4240.0), 0, atol=1e-12)
+
+
+def test_rotation_significance_threshold_pinned():
+    """The p < 0.01 and >= 1 px rules were fixed before the run."""
+    sig = lambda p, rms: cr.rotation_significant({"status": "ok", "p_value_F": p, "rms_rotation_px": rms})
+    assert sig(0.009, 2.0) and not sig(0.011, 2.0) and not sig(0.02, 2.0)
+    assert sig(1e-6, 1.0) and not sig(1e-6, 0.99)

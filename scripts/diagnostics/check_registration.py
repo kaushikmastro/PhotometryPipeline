@@ -18,20 +18,30 @@ Per image (a fixed-seed sample of orientation-PASS Survey images):
    convolution inside each mask), then masked normalised cross-correlation (Padfield
    2012) over +/-80 px; sub-pixel peak by a parabola per axis.
 3. Limb shift (where the lit limb is in the frame): edge positions along the outward
-   normals of the model's lit limb, the same edge locator on both images; the 2-D shift
-   is the least-squares solution of the normal offsets.
-4. A single small rotation omega, constant in J2000, is fitted to all images together.
-   A pointing error moves limb and interior together; a frame (pole) error moves the
-   interior but barely moves the limb of a near-spherical body. Two fits:
+   normals of the model's lit limb, the same edge locator on both images; the shift is
+   the least-squares solution of offset = n . s + b, with a per-image radial term b that
+   absorbs the locator's blur / limb-profile bias (iterated against the translated model).
+4. A single small rotation omega, constant in J2000, is fitted to all images together,
+   with a constant camera-frame offset (2 px parameters) common to all images, so that a
+   fixed boresight bias is not reported as a frame error. A pointing error moves limb and
+   interior together; a frame (pole) error moves the interior but barely moves the limb of
+   a near-spherical body (predicted with the PCK ellipsoid's limb contact points). Fits:
      * "differential": interior - limb (pointing cancels), images with a good limb;
-     * "interior": interior shifts alone (pointing errors act as noise).
+     * "interior": interior shifts alone (random pointing errors act as noise).
+   Each is tested at p < ROTATION_P_MAX, so the verdict's false-alarm rate is ~2 %.
+   The fitted omega is split into a pole tilt (omega x p) and a spin about the pole
+   (omega . p, a prime-meridian / longitude offset), and compared with the full rotation
+   between pck00010 and the revised PCK at the Survey epoch (tilt 2.55 deg, plus the W0
+   difference).
 
 Conventions
 -----------
 * Arrays: row = PDS line, column = PDS sample, exactly as ``PDS3Image.open`` returns them
   and as ``pixel_y``/``pixel_x`` index the geometry parquet.
 * A shift (dx, dy) is the position of a feature in the MEASURED image minus its position
-  in the MODEL image, in pixels; dx along +column, dy along +row.
+  in the MODEL image, in pixels; dx along +column, dy along +row. ``*_km`` columns are
+  sky-plane km (perpendicular to the line of sight; a distance on the surface is up to
+  1/cos(e) larger).
 * Camera frame (DAWN_FC2, from ``geometry_engine.compute_pixel_rays``): x = s(col - cx)
   IFOV with s = +1 for Survey (column 0 -> -X), y = (cy - row) IFOV, boresight +Z.
 * omega is a rotation vector in J2000 (rad; reported in deg). The DSK body coordinates p
@@ -96,6 +106,7 @@ MODEL_ERODE_PX = 6           # erode the model interior away from limb, terminat
 MEAS_ERODE_PX = 3            # erode the measured mask away from shadow and limb edges
 BORDER_PX = 5                # ignore pixels this close to the frame edge
 PEAK_EXCLUSION_PX = 8        # secondary peak: local maxima farther than this from the main one
+LATLON_TOL_DEG = 0.05        # reconstructed vs parquet lat/lon (guard)
 
 # Interior-match acceptance rules (all must hold)
 Q_MIN_PEAK = 0.20            # NCC at the peak
@@ -341,22 +352,34 @@ def _clipped_lstsq(o: np.ndarray, Nv: np.ndarray):
     return s, keep
 
 
+def _with_radial(Nv: np.ndarray) -> np.ndarray:
+    """Design rows (n_x, n_y, 1): a translation plus a per-image radial offset b. The edge
+    locator is biased radially (outward with blur, either way when the measured limb
+    profile differs from the model's: 0.2-0.5 px in the review's tests); b absorbs that
+    instead of letting it leak into the translation along the mean lit-limb normal."""
+    return np.hstack([Nv, np.ones((len(Nv), 1))])
+
+
 def measure_limb_shift(model_img, meas_img, pts: dict, max_iter: int = 4) -> dict:
     """Limb shift (dx, dy) from edge offsets along the model limb's outward normals.
 
     Each point: offset = edge(measured profile) - edge(model profile), the same locator on
-    both. The shift s solves offset_k = n_k . s in least squares with 3-sigma (MAD)
-    clipping. That is first order in s (a curved limb adds ~|s|^2 / 2r), so the
-    measurement is repeated against the model translated by the current estimate until
-    the correction is < 0.01 px; the result is exact for a pure translation.
+    both. The model offset_k = n_k . s + b (translation s, radial term b, see _with_radial)
+    is fitted in least squares with 3-sigma (MAD) clipping. That is first order in s (a
+    curved limb adds ~|s|^2 / 2r), so the measurement is repeated against the model
+    translated by the current estimate until the correction is < 0.01 px; the result is
+    exact for a pure translation. The arc-straightness rule uses the translation-only
+    normal matrix (as fixed before the run); ``eig_fraction_marginal`` is the same after
+    marginalising b (it is small for a half-lit limb, where s along the mean normal and b
+    are correlated; their joint uncertainty is in sig_dx / sig_dy).
     """
     t = np.arange(-LIMB_PROFILE_HALF, LIMB_PROFILE_HALF + 1e-9, LIMB_PROFILE_STEP)
     model = ndimage.gaussian_filter(np.nan_to_num(model_img, nan=0.0), LIMB_SMOOTH_PX)
     meas = ndimage.gaussian_filter(np.nan_to_num(meas_img, nan=0.0), LIMB_SMOOTH_PX)
-    out = {"n_points": 0, "dx": np.nan, "dy": np.nan, "sig_dx": np.nan,
-           "sig_dy": np.nan, "rms": np.nan, "eig_fraction": np.nan, "good": False,
-           "reject_reason": "", "used_index": np.array([], dtype=int), "offsets": np.array([]),
-           "iterations": 0}
+    out = {"n_points": 0, "dx": np.nan, "dy": np.nan, "radial": np.nan, "sig_dx": np.nan,
+           "sig_dy": np.nan, "rms": np.nan, "eig_fraction": np.nan,
+           "eig_fraction_marginal": np.nan, "good": False, "reject_reason": "",
+           "used_index": np.array([], dtype=int), "offsets": np.array([]), "iterations": 0}
     total = np.zeros(2)
     for it in range(max_iter):
         model_s = model if it == 0 else ndimage.shift(model, (total[1], total[0]), order=1)
@@ -365,19 +388,24 @@ def measure_limb_shift(model_img, meas_img, pts: dict, max_iter: int = 4) -> dic
         if len(o) < L_MIN_POINTS:
             out["reject_reason"] = f"points<{L_MIN_POINTS}"
             return out
-        ds, keep = _clipped_lstsq(o, Nv)
-        total = total + ds
-        if np.hypot(*ds) < 0.01:
+        N3 = _with_radial(Nv)
+        ds, keep = _clipped_lstsq(o, N3)
+        total = total + ds[:2]
+        if np.hypot(*ds[:2]) < 0.01:
             break
-    res = o[keep] - Nv[keep] @ ds
+    res = o[keep] - N3[keep] @ ds
     nk = int(keep.sum())
     M = Nv[keep].T @ Nv[keep]
+    M3 = N3[keep].T @ N3[keep]
     eig = float(np.linalg.eigvalsh(M / max(nk, 1))[0])
-    rms = float(np.sqrt(np.mean(res ** 2))) if nk else np.nan
-    cov = np.linalg.pinv(M) * (rms ** 2)
-    out.update(dx=float(total[0]), dy=float(total[1]), sig_dx=float(np.sqrt(cov[0, 0])),
-               sig_dy=float(np.sqrt(cov[1, 1])), rms=rms, eig_fraction=eig, n_points=nk,
-               keep=keep, normal_matrix=M)
+    schur = M3[:2, :2] - np.outer(M3[:2, 2], M3[:2, 2]) / M3[2, 2]
+    eig_m = float(np.linalg.eigvalsh(schur / max(nk, 1))[0])
+    rms = float(np.sqrt(np.sum(res ** 2) / max(nk - 3, 1))) if nk else np.nan
+    cov = np.linalg.pinv(M3) * (rms ** 2)
+    out.update(dx=float(total[0]), dy=float(total[1]), radial=float(ds[2]),
+               sig_dx=float(np.sqrt(cov[0, 0])), sig_dy=float(np.sqrt(cov[1, 1])), rms=rms,
+               eig_fraction=eig, eig_fraction_marginal=eig_m, n_points=nk, keep=keep,
+               normal_matrix=M3)
     reasons = []
     if nk < L_MIN_POINTS:
         reasons.append(f"points<{L_MIN_POINTS}")
@@ -463,52 +491,75 @@ def silhouette_jacobian(P_cam: np.ndarray, c_cam: np.ndarray, C_j2000_to_cam: np
     img_of_n3 = projection_jacobian(P, ifov, sign) @ n3[..., None]   # (N, 2, 1) px per km
     off = np.sum(Nv * img_of_n3[..., 0], axis=1)               # normal offset px per km
     g_px = g * off[:, None]                                    # (N, 3) px per rad
-    M = Nv.T @ Nv
-    return np.linalg.pinv(M) @ (Nv.T @ g_px)
+    N3 = _with_radial(Nv)                                      # same model as the measurement
+    return (np.linalg.pinv(N3.T @ N3) @ (N3.T @ g_px))[:2]
 
 
-def fit_rotation(y: np.ndarray, A: np.ndarray, n_boot: int = BOOTSTRAP_N, seed: int = 0) -> dict:
-    """Least-squares omega (rad, J2000) from per-image 2-vectors y (n, 2) = A (n, 2, 3) omega.
-    Errors from the residual scatter (unknown per-image noise, e.g. pointing). Also a
-    bootstrap over images."""
+def _design(A: np.ndarray, offset: bool) -> np.ndarray:
+    """Rows of the linear model for stacked (dx, dy): omega (3) and, with ``offset``, a
+    constant camera-frame shift (2) common to all images."""
+    X = A.reshape(-1, 3)
+    if offset:
+        X = np.hstack([X, np.tile(np.eye(2), (len(A), 1))])
+    return X
+
+
+def fit_rotation(y: np.ndarray, A: np.ndarray, n_boot: int = BOOTSTRAP_N, seed: int = 0,
+                 offset: bool = True) -> dict:
+    """Least-squares omega (rad, J2000) from per-image 2-vectors y (n, 2) = A (n, 2, 3) omega
+    [+ b]. With ``offset`` (default) a constant camera-frame shift b (px), common to all
+    images, is fitted as well: a fixed boresight / camera-alignment bias is constant in the
+    camera frame and would otherwise be absorbed by omega and reported as a frame error.
+    Errors come from the residual scatter (unknown per-image noise, e.g. random pointing),
+    with a bootstrap over images as a check. Significance of omega: F-test of the full model
+    against the same model without omega (offset only, or zero)."""
     y = np.asarray(y, float)
     A = np.asarray(A, float)
     n = len(y)
-    out = {"n_images": n}
-    if n < 3:
+    k = 5 if offset else 3
+    out = {"n_images": n, "offset_fitted": offset}
+    if 2 * n <= k + 1:
         out["status"] = "too few images"
         return out
-    Y, X = y.reshape(-1), A.reshape(-1, 3)
-    w, *_ = np.linalg.lstsq(X, Y, rcond=None)
-    res = Y - X @ w
-    dof = len(Y) - 3
-    s2 = float(res @ res / dof)
-    XtX_inv = np.linalg.inv(X.T @ X)
-    cov = s2 * XtX_inv
-    chi2 = float(w @ np.linalg.solve(cov, w))
-    p = float(stats.chi2.sf(chi2, 3))
-    # F-test of the 3-parameter model against omega = 0 (same thing for Gaussian noise but
-    # exact for small n)
-    F = (float(Y @ Y) - float(res @ res)) / 3 / s2
+    Y = y.reshape(-1)
+    X = _design(A, offset)
+    beta, *_ = np.linalg.lstsq(X, Y, rcond=None)
+    res = Y - X @ beta
+    dof = len(Y) - k
+    rss1 = float(res @ res)
+    s2 = rss1 / dof
+    cov_all = s2 * np.linalg.inv(X.T @ X)
+    w, cov = beta[:3], cov_all[:3, :3]
+    if offset:
+        b0, *_ = np.linalg.lstsq(X[:, 3:], Y, rcond=None)
+        rss0 = float(np.sum((Y - X[:, 3:] @ b0) ** 2))
+    else:
+        rss0 = float(Y @ Y)
+    F = (rss0 - rss1) / 3 / s2
     pF = float(stats.f.sf(F, 3, dof))
+    chi2 = float(w @ np.linalg.solve(cov, w))
     rng = np.random.default_rng(seed)
     boots = []
     for _ in range(n_boot):
         idx = rng.integers(0, n, n)
-        Xb, Yb = A[idx].reshape(-1, 3), y[idx].reshape(-1)
-        if np.linalg.matrix_rank(Xb) == 3:
-            boots.append(np.linalg.lstsq(Xb, Yb, rcond=None)[0])
+        Xb, Yb = _design(A[idx], offset), y[idx].reshape(-1)
+        if np.linalg.matrix_rank(Xb) == k:
+            boots.append(np.linalg.lstsq(Xb, Yb, rcond=None)[0][:3])
     boots = np.asarray(boots)
-    pred = (A @ w)
+    pred = A @ w
     out.update(
         status="ok", omega_rad=w.tolist(), cov_rad2=cov.tolist(),
         omega_deg=np.rad2deg(w).tolist(), sigma_deg=np.rad2deg(np.sqrt(np.diag(cov))).tolist(),
         boot_sigma_deg=np.rad2deg(boots.std(axis=0)).tolist() if len(boots) else None,
-        angle_deg=float(np.rad2deg(np.linalg.norm(w))), chi2=chi2, p_value=p, F=F, p_value_F=pF,
+        angle_deg=float(np.rad2deg(np.linalg.norm(w))), chi2=chi2,
+        p_value=float(stats.chi2.sf(chi2, 3)), F=F, p_value_F=pF,
+        offset_px=beta[3:].tolist() if offset else None,
+        offset_sigma_px=np.sqrt(np.diag(cov_all)[3:]).tolist() if offset else None,
         rms_data_px=float(np.sqrt(np.mean(np.sum(y ** 2, 1)))),
-        rms_resid_px=float(np.sqrt(np.mean(np.sum((y - pred) ** 2, 1)))),
+        rms_resid_px=float(np.sqrt(rss1 / n)),
         rms_rotation_px=float(np.sqrt(np.mean(np.sum(pred ** 2, 1)))),
-        explained_fraction=float(1 - (res @ res) / (Y @ Y)) if Y @ Y > 0 else float("nan"),
+        explained_fraction=float(1 - rss1 / (Y @ Y)) if Y @ Y > 0 else float("nan"),
+        explained_by_rotation=float(1 - rss1 / rss0) if rss0 > 0 else float("nan"),
         condition_number=float(np.linalg.cond(X)),
         cov_eigen_sigma_deg=np.rad2deg(np.sqrt(np.clip(np.linalg.eigvalsh(cov), 0, None))).tolist(),
     )
@@ -562,7 +613,8 @@ def decide(interior_shifts_px: np.ndarray, fits: dict[str, dict]) -> dict:
     """Verdict from the rules fixed in the module docstring."""
     s = np.asarray(interior_shifts_px, float)
     n = int(np.isfinite(s).sum())
-    sig = {k: rotation_significant(f) for k, f in fits.items()}
+    # the two pre-specified fits only; "differential_with_offset" is a reported sensitivity check
+    sig = {k: rotation_significant(fits[k]) for k in ("interior", "differential") if k in fits}
     med = float(np.nanmedian(s)) if n else float("nan")
     if n < MIN_GOOD_INTERIOR:
         verdict = "inconclusive"
@@ -625,11 +677,15 @@ def make_spice(data_root: Path) -> Spice:
                          surface_intercept_method="DSK/UNPRIORITIZED",
                          output_subdir="UNUSED_pole_check_never_written")
     axis = sample_axis_for_phase("survey")
-    return Spice(engine=eng, sign=1.0 if axis == "col0_minus_x" else -1.0, sample_axis=axis)
+    sign = 1.0 if axis == "col0_minus_x" else -1.0
+    if sign != 1.0:   # Survey: column 0 -> -X (CLAUDE.md conventions table)
+        raise RuntimeError(f"Survey sample axis is {axis!r}; expected col0_minus_x")
+    return Spice(engine=eng, sign=sign, sample_axis=axis)
 
 
-def read_pck_pole(path: Path, body: str = "2000004") -> tuple[float, float]:
-    """POLE_RA / POLE_DEC constants of a text PCK (first value of each)."""
+def read_pck_orientation(path: Path, body: str = "2000004") -> dict:
+    """POLE_RA, POLE_DEC (first values) and PM (W0, rate deg/day) of a text PCK; only
+    \\begindata blocks are read."""
     txt = path.read_text(errors="replace")
     vals = {}
     in_data = False
@@ -642,11 +698,35 @@ def read_pck_pole(path: Path, body: str = "2000004") -> tuple[float, float]:
             in_data = False
             continue
         if in_data:
-            for key in ("POLE_RA", "POLE_DEC"):
+            for key in ("POLE_RA", "POLE_DEC", "PM"):
                 tag = f"BODY{body}_{key}"
-                if s.upper().startswith(tag):
-                    vals[key] = float(s.split("(")[1].split()[0])
-    return vals["POLE_RA"], vals["POLE_DEC"]
+                rest = s.upper()[len(tag):].lstrip()
+                if s.upper().startswith(tag) and rest.startswith("="):
+                    vals[key] = [float(x) for x in s.split("(")[1].split(")")[0].split()]
+    return {"ra": vals["POLE_RA"][0], "dec": vals["POLE_DEC"][0],
+            "w0": vals.get("PM", [np.nan, np.nan])[0], "wdot": vals.get("PM", [np.nan, np.nan])[1]}
+
+
+def read_pck_pole(path: Path, body: str = "2000004") -> tuple[float, float]:
+    o = read_pck_orientation(path, body)
+    return o["ra"], o["dec"]
+
+
+def iau_body_to_j2000(ra: float, dec: float, w: float) -> np.ndarray:
+    """Body-fixed -> J2000 for the IAU model (pole ra, dec; prime meridian w; deg)."""
+    from scipy.spatial.transform import Rotation
+    return Rotation.from_euler("ZXZ", [ra + 90.0, 90.0 - dec, w], degrees=True).as_matrix()
+
+
+def expected_rotation(ours: dict, revised: dict, days_since_j2000: float) -> np.ndarray:
+    """Rotation vector (rad, J2000) of E = M_rev M_ours^T at the given epoch: where the
+    revised orientation puts a body-fixed point relative to ours, if the DSK's body
+    coordinates were defined in the revised frame. Pole tilt plus a spin about the pole
+    (the prime-meridian difference); both are near-constant over Survey."""
+    from scipy.spatial.transform import Rotation
+    m = [iau_body_to_j2000(o["ra"], o["dec"], o["w0"] + o["wdot"] * days_since_j2000)
+         for o in (ours, revised)]
+    return Rotation.from_matrix(m[1] @ m[0].T).as_rotvec()
 
 
 def build_catalog(sp: Spice, orientation_csv: Path, raw_dir: Path) -> pd.DataFrame:
@@ -677,7 +757,7 @@ def build_catalog(sp: Spice, orientation_csv: Path, raw_dir: Path) -> pd.DataFra
 def load_geometry_grids(path: Path, shape: tuple[int, int]) -> dict:
     import pyarrow.parquet as pq
     cols = ["pixel_x", "pixel_y", "iof", "incidence", "emission", "phase", "latitude",
-            "longitude", "range_km"]
+            "longitude", "range_km", "pixel_solid_angle_sr"]
     t = pq.read_table(path, columns=cols).to_pandas()
     g = {}
     for c in cols[2:]:
@@ -760,6 +840,15 @@ def process_image(row: pd.Series, sp: Spice, geometry_dir: Path, raw_dir: Path, 
                                           dlon * np.cos(np.deg2rad(lat_c)))))
     radius_med = float(np.median(np.linalg.norm(qb, axis=1)))
     radii = tuple(float(x) for x in spiceypy.bodvrd("VESTA", "RADII", 3)[1])
+    # Guards (review): the reconstruction must reproduce the parquet's own lat/lon, and C
+    # (used by every Jacobian) must be the J2000 -> camera rotation consistent with R_cb.
+    if not latlon_err < LATLON_TOL_DEG:
+        raise RuntimeError(f"{row.image_id}: reconstructed lat/lon differ from the parquet by "
+                           f"{latlon_err:.3f} deg (> {LATLON_TOL_DEG})")
+    R_jb = np.asarray(spiceypy.pxform("J2000", "IAU_VESTA", et - lt))
+    c_err = float(np.abs(R_jb @ C.T - R_cb).max())
+    if not c_err < 1e-9:
+        raise RuntimeError(f"{row.image_id}: J2000->camera matrix inconsistent ({c_err:.1e})")
 
     # interior prediction: band-pass-energy-weighted mean over the overlap at zero shift
     w_mask = mmask & emask
@@ -767,7 +856,12 @@ def process_image(row: pd.Series, sp: Spice, geometry_dir: Path, raw_dir: Path, 
     J = displacement_jacobian(P[w_mask], c_cam, C, eng.ifov, sp.sign)
     A_int = np.tensordot(wv / wv.sum(), J, axes=(0, 0)) if wv.sum() > 0 else np.full((2, 3), np.nan)
     rng_med = float(np.nanmedian(g["range_km"][w_mask])) if w_mask.any() else float("nan")
+    # sky-plane km per px (perpendicular to the line of sight; a surface distance is up to
+    # 1/cos(e) larger). Cross-checked against the parquet's own per-pixel solid angle.
     km_per_px = rng_med * 0.5 * (eng.ifov[0] + eng.ifov[1])
+    km_alt = float(np.nanmedian(np.sqrt(g["pixel_solid_angle_sr"][w_mask]) * g["range_km"][w_mask]))
+    if not abs(km_alt / km_per_px - 1) < 0.02:   # solid angle shrinks ~cos^3 off-axis
+        raise RuntimeError(f"{row.image_id}: km/px {km_per_px:.4f} vs solid-angle {km_alt:.4f}")
 
     # limb
     pts = limb_points(g["valid"], g["incidence"], g["emission"])
@@ -796,7 +890,8 @@ def process_image(row: pd.Series, sp: Spice, geometry_dir: Path, raw_dir: Path, 
         "km_per_px": km_per_px, "peak": q["peak"], "second": q["second"],
         "distinct": q["distinct"], "overlap": q["overlap"], "edge_distance": q["edge_distance"],
         "interior_good": q["good"], "interior_reject": q["reject_reason"],
-        "limb_dx_px": lres["dx"], "limb_dy_px": lres["dy"], "limb_sig_dx": lres["sig_dx"],
+        "limb_dx_px": lres["dx"], "limb_dy_px": lres["dy"], "limb_radial_px": lres.get("radial", np.nan),
+        "limb_sig_dx": lres["sig_dx"],
         "limb_sig_dy": lres["sig_dy"], "limb_n": lres["n_points"], "limb_rms_px": lres["rms"],
         "limb_eig": lres["eig_fraction"], "limb_good": lres["good"],
         "limb_reject": lres["reject_reason"],
@@ -837,7 +932,7 @@ def _git_commit() -> str:
         c = subprocess.run(["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"], capture_output=True,
                            text=True, check=True).stdout.strip()
         dirty = subprocess.run(["git", "-C", str(REPO_ROOT), "status", "--porcelain", "--",
-                                "scripts/diagnostics/check_registration.py"],
+                                "scripts/diagnostics/check_registration.py", "scripts/extract", "src"],
                                capture_output=True, text=True).stdout.strip()
         return c + ("+dirty" if dirty else "")
     except Exception:
@@ -856,10 +951,16 @@ def parse_args(argv=None):
     p.add_argument("--seed", type=int, default=20261223)
     p.add_argument("--images", nargs="*", help="explicit image ids (skip the selection)")
     p.add_argument("--no-plots", action="store_true")
+    p.add_argument("--refit", action="store_true",
+                   help="redo only the fits from <output-dir>/results.csv of an earlier run")
+    p.add_argument("--reuse-catalog", action="store_true",
+                   help="read <output-dir>/catalog.csv of an earlier run instead of re-reading ~1,100 "
+                        "labels and SPICE sub-spacecraft points (692 s on Lustre); it depends only "
+                        "on the labels, kernels and orientation CSV")
     return p.parse_args(argv)
 
 
-def summarise_fits(df: pd.DataFrame, pole_ours, pole_rev) -> dict:
+def summarise_fits(df: pd.DataFrame, pole_ours, pole_rev, expected_omega=None) -> dict:
     gi = df[df.interior_good]
     fits = {}
     if len(gi):
@@ -870,7 +971,11 @@ def summarise_fits(df: pd.DataFrame, pole_ours, pole_rev) -> dict:
     if len(gd) >= MIN_GOOD_DIFFERENTIAL:
         A = np.array([np.array(a) - np.array(b) for a, b in zip(gd.A_int, gd.A_limb)])
         y = gd[["dx_px", "dy_px"]].to_numpy() - gd[["limb_dx_px", "limb_dy_px"]].to_numpy()
-        fits["differential"] = fit_rotation(y, A)
+        # A camera-frame pointing bias moves interior and limb alike and cancels here, so no
+        # offset term: with it the spin trades against an x offset for these views and leaks
+        # ~0.05 deg into the tilt (synthetic test). The offset variant is kept for comparison.
+        fits["differential"] = fit_rotation(y, A, offset=False)
+        fits["differential_with_offset"] = fit_rotation(y, A)
     else:
         fits["differential"] = {"status": f"only {len(gd)} images with good interior and limb "
                                           f"(< {MIN_GOOD_DIFFERENTIAL})", "n_images": len(gd)}
@@ -883,10 +988,17 @@ def summarise_fits(df: pd.DataFrame, pole_ours, pole_rev) -> dict:
         if f.get("status") != "ok":
             continue
         sub = gi if name == "interior" else gd
+        if name == "differential_with_offset":
+            continue
         A = (np.array([np.array(a) for a in sub.A_int]) if name == "interior" else
              np.array([np.array(a) - np.array(b) for a, b in zip(sub.A_int, sub.A_limb)]))
         pred = A @ pole_change
         f["pole_change_tilt_only_rms_px"] = float(np.sqrt(np.mean(np.sum(pred ** 2, 1))))
+        if expected_omega is not None:
+            pe = A @ expected_omega
+            f["expected_full_rotation_rms_px"] = float(np.sqrt(np.mean(np.sum(pe ** 2, 1))))
+            f["expected_omega_deg"] = np.rad2deg(expected_omega).tolist()
+            f["expected_spin_deg"] = float(np.rad2deg(expected_omega @ radec_unit(*pole_ours)))
     return fits
 
 
@@ -895,6 +1007,29 @@ def _pole_change_omega(pole_ours, pole_rev) -> np.ndarray:
     p, r = radec_unit(*pole_ours), radec_unit(*pole_rev)
     ax = np.cross(p, r)
     return ax / np.linalg.norm(ax) * np.arccos(np.clip(p @ r, -1, 1))
+
+
+def _parse_matrix(s) -> np.ndarray:
+    """A 2x3 matrix stored in results.csv (JSON, or a Python list repr with nan)."""
+    if isinstance(s, (list, np.ndarray)):
+        return np.asarray(s, float)
+    return np.asarray(json.loads(str(s).replace("nan", "NaN")), float)
+
+
+def _write_results(df: pd.DataFrame, path: Path) -> None:
+    csv = df.copy()
+    csv["A_int"] = [json.dumps(np.asarray(a).tolist()) for a in df.A_int]
+    csv["A_limb"] = [json.dumps(np.asarray(a).tolist()) for a in df.A_limb]
+    csv.to_csv(path, index=False)
+
+
+def load_results(path: Path) -> pd.DataFrame:
+    df = pd.read_csv(path)
+    df["A_int"] = [_parse_matrix(s) for s in df.A_int]
+    df["A_limb"] = [_parse_matrix(s) for s in df.A_limb]
+    for c in ("interior_good", "limb_good"):
+        df[c] = df[c].astype(str).str.lower().eq("true")
+    return df
 
 
 def main(argv=None) -> int:
@@ -908,46 +1043,63 @@ def main(argv=None) -> int:
         plots.mkdir(exist_ok=True)
 
     import build_ratio_map as brm
-    import spiceypy
     cfg = brm.load_config(args.config)
     region = next(r for r in cfg["regions"] if r.name == args.region)
     model = brm.make_model(cfg, region)
-    sp = make_spice(DATA_ROOT)
-    pole_ours = (float(spiceypy.bodvrd("VESTA", "POLE_RA", 3)[1][0]),
-                 float(spiceypy.bodvrd("VESTA", "POLE_DEC", 3)[1][0]))
     pole_rev = read_pck_pole(args.revised_pck)
-    print(f"pole (loaded PCK) {pole_ours}, revised {pole_rev} ({args.revised_pck})", flush=True)
 
-    cat_path = out / "catalog.csv"
-    t0 = time.time()
-    catalog = build_catalog(sp, args.orientation_csv, args.raw_dir)
-    catalog.to_csv(cat_path, index=False)
-    print(f"catalog: {len(catalog)} PASS images in {time.time() - t0:.0f} s", flush=True)
-    if args.images:
-        sel = catalog[catalog.image_id.isin(args.images)].reset_index(drop=True)
+    if args.refit:
+        # fits only, from a previous run's per-image results (no SPICE, no image reads)
+        df = load_results(out / "results.csv")
+        pole_ours = read_pck_pole(DATA_ROOT / "spice_kernels/pck00010.tpc")
+        print(f"refit from {out / 'results.csv'} ({len(df)} images); pole {pole_ours}, "
+              f"revised {pole_rev}", flush=True)
     else:
-        sel = select_images(catalog, seed=args.seed)
-    sel.to_csv(out / "selection.csv", index=False)
-    print(f"selected {len(sel)} images (seed {args.seed})", flush=True)
+        import spiceypy
+        sp = make_spice(DATA_ROOT)
+        pole_ours = (float(spiceypy.bodvrd("VESTA", "POLE_RA", 3)[1][0]),
+                     float(spiceypy.bodvrd("VESTA", "POLE_DEC", 3)[1][0]))
+        print(f"pole (loaded PCK) {pole_ours}, revised {pole_rev} ({args.revised_pck})", flush=True)
 
-    rows = []
-    for _, r in sel.iterrows():
-        res = process_image(r, sp, args.geometry_dir, args.raw_dir, model,
-                            None if args.no_plots else plots)
-        rows.append(res)
-        print(f"{res['image_id']} {res['letter']} dx={res['dx_px']:+7.2f} dy={res['dy_px']:+7.2f} "
-              f"peak={res['peak']:.2f} dist={res['distinct']:.2f} good={res['interior_good']} "
-              f"limb=({res['limb_dx_px']:+.2f},{res['limb_dy_px']:+.2f}) n={res['limb_n']} "
-              f"good={res['limb_good']} {res['limb_reject']} latlon={res['latlon_check_deg']:.3f} "
-              f"[{res['seconds']:.0f}s]", flush=True)
-    df = pd.DataFrame(rows)
-    df.to_csv(out / "results.csv", index=False)
+        t0 = time.time()
+        if args.reuse_catalog and (out / "catalog.csv").exists():
+            catalog = pd.read_csv(out / "catalog.csv")
+            print(f"catalog reused from {out / 'catalog.csv'}", flush=True)
+        else:
+            catalog = build_catalog(sp, args.orientation_csv, args.raw_dir)
+            catalog.to_csv(out / "catalog.csv", index=False)
+        print(f"catalog: {len(catalog)} PASS images in {time.time() - t0:.0f} s", flush=True)
+        if args.images:
+            sel = catalog[catalog.image_id.isin(args.images)].reset_index(drop=True)
+        else:
+            sel = select_images(catalog, seed=args.seed)
+        sel.to_csv(out / "selection.csv", index=False)
+        print(f"selected {len(sel)} images (seed {args.seed})", flush=True)
 
-    fits = summarise_fits(df, pole_ours, pole_rev)
+        rows = []
+        for _, r in sel.iterrows():
+            res = process_image(r, sp, args.geometry_dir, args.raw_dir, model,
+                                None if args.no_plots else plots)
+            rows.append(res)
+            _write_results(pd.DataFrame(rows), out / "results.csv")   # after every image
+            print(f"{res['image_id']} {res['letter']} dx={res['dx_px']:+7.2f} dy={res['dy_px']:+7.2f} "
+                  f"peak={res['peak']:.2f} dist={res['distinct']:.2f} good={res['interior_good']} "
+                  f"limb=({res['limb_dx_px']:+.2f},{res['limb_dy_px']:+.2f}) n={res['limb_n']} "
+                  f"good={res['limb_good']} {res['limb_reject']} latlon={res['latlon_check_deg']:.3f} "
+                  f"[{res['seconds']:.0f}s]", flush=True)
+        df = pd.DataFrame(rows)
+        _write_results(df, out / "results.csv")
+
+    days = float((pd.to_datetime(df.utc).median() - pd.Timestamp("2000-01-01T12:00:00"))
+                 / pd.Timedelta(days=1))
+    exp_omega = expected_rotation(read_pck_orientation(DATA_ROOT / "spice_kernels/pck00010.tpc"),
+                                  read_pck_orientation(args.revised_pck), days)
+    fits = summarise_fits(df, pole_ours, pole_rev, exp_omega)
     good_shift = df.loc[df.interior_good, "shift_px"].to_numpy()
     decision = decide(good_shift, fits)
     summary = {
-        "git_commit": _git_commit(), "geometry_dir": str(args.geometry_dir),
+        "git_commit": _git_commit(), "refit_only": bool(args.refit),
+        "geometry_dir": str(args.geometry_dir),
         "orientation_csv": str(args.orientation_csv), "config": str(args.config),
         "region": region.name, "model_parameters": model.parameters, "seed": args.seed,
         "n_images": len(df), "n_interior_good": int(df.interior_good.sum()),
@@ -961,8 +1113,8 @@ def main(argv=None) -> int:
     }
     (out / "fit.json").write_text(json.dumps(summary, indent=2, default=float))
     print(json.dumps({"decision": decision, "fits": {k: {kk: f.get(kk) for kk in (
-        "status", "n_images", "omega_deg", "sigma_deg", "angle_deg", "p_value_F",
-        "rms_rotation_px", "explained_fraction")} for k, f in fits.items()}}, indent=1, default=float))
+        "status", "n_images", "omega_deg", "sigma_deg", "angle_deg", "p_value_F", "offset_px",
+        "rms_rotation_px", "explained_by_rotation")} for k, f in fits.items()}}, indent=1, default=float))
     return 0
 
 
