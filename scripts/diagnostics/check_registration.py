@@ -932,7 +932,8 @@ def _git_commit() -> str:
         c = subprocess.run(["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"], capture_output=True,
                            text=True, check=True).stdout.strip()
         dirty = subprocess.run(["git", "-C", str(REPO_ROOT), "status", "--porcelain", "--",
-                                "scripts/diagnostics/check_registration.py", "scripts/extract", "src"],
+                                "scripts/diagnostics/check_registration.py",
+                                "scripts/diagnostics/pole_retrace.py", "scripts/extract", "src"],
                                capture_output=True, text=True).stdout.strip()
         return c + ("+dirty" if dirty else "")
     except Exception:
@@ -957,6 +958,12 @@ def parse_args(argv=None):
                    help="read <output-dir>/catalog.csv of an earlier run instead of re-reading ~1,100 "
                         "labels and SPICE sub-spacecraft points (692 s on Lustre); it depends only "
                         "on the labels, kernels and orientation CSV")
+    p.add_argument("--catalog", type=Path, default=None,
+                   help="read this catalog.csv (implies reuse); for runs whose output dir differs")
+    p.add_argument("--extra-kernel", type=Path, action="append", default=[],
+                   help="text kernel loaded after the metakernel (later loads win), e.g. a test PCK; "
+                        "the geometry under --geometry-dir must have been traced with the same one, "
+                        "or the lat/lon guard stops the run")
     return p.parse_args(argv)
 
 
@@ -1051,26 +1058,37 @@ def main(argv=None) -> int:
     if args.refit:
         # fits only, from a previous run's per-image results (no SPICE, no image reads)
         df = load_results(out / "results.csv")
-        pole_ours = read_pck_pole(DATA_ROOT / "spice_kernels/pck00010.tpc")
+        # the orientation the geometry was traced with: the last extra kernel, else pck00010
+        pole_ours = read_pck_pole(args.extra_kernel[-1] if args.extra_kernel
+                                  else DATA_ROOT / "spice_kernels/pck00010.tpc")
         print(f"refit from {out / 'results.csv'} ({len(df)} images); pole {pole_ours}, "
               f"revised {pole_rev}", flush=True)
     else:
         import spiceypy
         sp = make_spice(DATA_ROOT)
+        for k in args.extra_kernel:
+            if not k.is_file():
+                raise FileNotFoundError(k)
+            spiceypy.furnsh(str(k))
+            print(f"extra kernel loaded: {k}", flush=True)
         pole_ours = (float(spiceypy.bodvrd("VESTA", "POLE_RA", 3)[1][0]),
                      float(spiceypy.bodvrd("VESTA", "POLE_DEC", 3)[1][0]))
         print(f"pole (loaded PCK) {pole_ours}, revised {pole_rev} ({args.revised_pck})", flush=True)
 
         t0 = time.time()
-        if args.reuse_catalog and (out / "catalog.csv").exists():
-            catalog = pd.read_csv(out / "catalog.csv")
-            print(f"catalog reused from {out / 'catalog.csv'}", flush=True)
+        cat_path = args.catalog if args.catalog is not None else out / "catalog.csv"
+        if args.catalog is not None or (args.reuse_catalog and cat_path.exists()):
+            catalog = pd.read_csv(cat_path)        # a missing --catalog file raises here
+            print(f"catalog reused from {cat_path}", flush=True)
         else:
             catalog = build_catalog(sp, args.orientation_csv, args.raw_dir)
             catalog.to_csv(out / "catalog.csv", index=False)
         print(f"catalog: {len(catalog)} PASS images in {time.time() - t0:.0f} s", flush=True)
         if args.images:
             sel = catalog[catalog.image_id.isin(args.images)].reset_index(drop=True)
+            missing = sorted(set(args.images) - set(sel.image_id))
+            if missing:
+                raise ValueError(f"--images not in the catalog (not PASS?): {missing}")
         else:
             sel = select_images(catalog, seed=args.seed)
         sel.to_csv(out / "selection.csv", index=False)
@@ -1092,13 +1110,17 @@ def main(argv=None) -> int:
 
     days = float((pd.to_datetime(df.utc).median() - pd.Timestamp("2000-01-01T12:00:00"))
                  / pd.Timedelta(days=1))
-    exp_omega = expected_rotation(read_pck_orientation(DATA_ROOT / "spice_kernels/pck00010.tpc"),
-                                  read_pck_orientation(args.revised_pck), days)
+    # pck00010 -> revised PCK, for scale; meaningless when the geometry used a test PCK
+    exp_omega = None if args.extra_kernel else expected_rotation(
+        read_pck_orientation(DATA_ROOT / "spice_kernels/pck00010.tpc"),
+        read_pck_orientation(args.revised_pck), days)
     fits = summarise_fits(df, pole_ours, pole_rev, exp_omega)
     good_shift = df.loc[df.interior_good, "shift_px"].to_numpy()
     decision = decide(good_shift, fits)
     summary = {
         "git_commit": _git_commit(), "refit_only": bool(args.refit),
+        "extra_kernels": [str(k) for k in args.extra_kernel],
+        "pole_ours": list(pole_ours),
         "geometry_dir": str(args.geometry_dir),
         "orientation_csv": str(args.orientation_csv), "config": str(args.config),
         "region": region.name, "model_parameters": model.parameters, "seed": args.seed,

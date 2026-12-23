@@ -138,8 +138,8 @@ overridable with `GEOMETRY_V2_ROOT` / `GEOMETRY_V1_ROOT`).
 
 **Pole / registration check (Dec 2026): STOP.** Survey v2 interior topography sits ~12 km
 (median 47 px) from where the geometry puts it; a common rotation matches the Dawn revised
-pole tilt. Not yet confirmed by a re-trace. Details under "Survey v2: frame, version
-letters, ratio maps, pole check" below.
+pole tilt. A re-trace with that pole cuts it to ~8 px but does not pass the test (Dec 23).
+Details under "Survey v2: frame, version letters, ratio maps, pole check" below.
 
 ## CRITICAL: Hapke macroscopic-roughness bug (Oct 2026)
 
@@ -860,23 +860,50 @@ job 27098060; tests `tests/test_check_registration.py`). Verdict by the rules fi
   Dawn revised pole (`dawn_vesta_SPG20160901.tpc`) predicts 2.39, 0.87 deg (2.55 deg): 2.0 sigma
   from the prediction, 8.7 sigma from zero. Spin about the pole +2.52 +- 0.20 deg (the SPG
   PCK's prime meridian would give -3.75 deg: the DSK's longitude zero matches neither PCK).
-- Reading (not yet tested): the 110825 Gaskell DSK seems to be built in a frame with about
-  the Dawn revised pole, while we orient it with pck00010.
 - Limitations: only 1 image has an accepted limb, so the interior-minus-limb (pointing-free)
   fit was impossible (needs >= 8); pointing vs frame rests on the inertial-rotation fit with
   the offset term and on the limb lying on the model limb in the plots. Interior-only data
   separate a boresight bias from a rotation only through the spread of view orientations
   (offset sigma ~1 px). km are sky-plane (range x IFOV). Limb locator bias <= 0.15 px for a
   realistic profile mismatch, ~0.6 px for a 50 % mismatch on a half arc.
-- Proposed test (NOT run): re-trace FC21B0005087, 0006517, 0006525, 0006713, 0004223 into a
-  new scratch dir with (a) pck00010 with POLE_RA/DEC = 309.0319/42.2228, (b) the full SPG
-  PCK; rerun the check on them (`--images ... --geometry-dir <dir>`). Pass = median <= 3 px
-  and no significant rotation. Until then per-pixel Survey v2 positions (ratio maps, any
-  per-pixel map) carry ~12 km errors; the effect on binned fits is not measured.
+- **Re-trace test** (`scripts/diagnostics/pole_retrace.py`, jobs 27098294-7, 2026-12-23). 10 images
+  (the 5 strongest fit images + 5 never in the fit: F1F 4033/4073, F1D 4516/4674, F1B 5047)
+  re-traced with a text PCK loaded after the metakernel (it replaces pck00010's BODY2000004
+  values; IAU_VESTA, VESTA_FIXED and the DSK follow, checked with pxform to 1e-12). Same engine
+  code, metakernel and DSK method as v2. Geometry in
+  `/scratch/kaushim07/vesta_data/geometry/pole_retrace_20261223/{a1,a2,c}/` (+ `pck/`).
+  Variants: a1 pole 309.031/42.235, W0 292, rate 1617.332776; a2 same with rate 1617.3329428;
+  c pck00010 rotated by the fitted omega (pole 308.8995/42.7714, W0 292.4467). Predicted vs fit
+  (tilt E, N, spin): a1 +2.41, +0.84, +2.15; a2 +2.41, +0.82, +2.86 (both within 2 sigma);
+  full SPG PCK spin -3.75 (31 sigma off).
+
+  | | median shift, 10 img | median peak (v2: 0.31) | held-out peak (v2: 0.195) | accepted | remaining omega |
+  |---|---|---|---|---|---|
+  | v2 | 47.4 px | 0.31 | 0.195 | 5/10 | — |
+  | a1 | 8.2 px | 0.79 | 0.83 | 10/10 | 0.44 deg, p 3e-5; tilt -0.31, +0.28; spin -0.15 +- 0.08 |
+  | a2 | 14.7 px | 0.73 | 0.79 | 10/10 | 0.94 deg, p 6e-9; spin -0.84 |
+  | c | 7.8 px | 0.76 | 0.79 | 10/10 | 0.63 deg, p 8e-7; spin -0.50 |
+
+  All variants also leave a common camera-frame offset of about (-0.5, -3.3) px. **No variant
+  passes** (median <= 3 px and no significant rotation), although every one raises the peaks a
+  lot and recovers all 5 held-out images. a1 is best: in its 3 images with an accepted limb,
+  limb and interior agree to 1-4 px, so its remaining shift looks like pointing, which a PCK
+  cannot fix; in a2 and c they still differ by 6-10 px. Per-pixel change vs v2 (pooled, 10 images): |di|
+  median 6.3-6.6 deg, p90 17-18 deg; |de| the same; phase unchanged. So the ~12 km shift
+  changes per-pixel i, e a lot (1.7 km facets). The effect on binned fits is not measured.
+- The 110825 DSK is built in a frame with about the Dawn revised pole and a prime meridian
+  ~2.2 deg from pck00010's (a1). **Do not rebuild until the remaining 8 px are understood.**
+- HAMO/LAMO: every grind loads `dawn_dynamic.tm`, whose only Vesta PCK is pck00010 (also in the
+  2026-06-16 backup; the June HAMO/LAMO logs show this metakernel). They use the same DSK and
+  PCK, so the same frame error is expected there. Untested. `dawn_2007_v01.tm` names a mission
+  PCK `dawn_vesta_v05.tpc` that is not on disk.
 - Running it: stage the inputs to node-local disk first (Lustre stalls; see
   `.tmp/pole_check/run_staged.sh`, not tracked), then `python
   scripts/diagnostics/check_registration.py --reuse-catalog --geometry-dir <staged>
   --raw-dir <staged>` via sbatch. Outputs in `outputs/pole_check/` (not committed).
+  Re-trace: `pole_retrace.py verify --pck-dir <dir>` (writes the test PCKs), then
+  `sbatch -J retrace_<v> scripts/submit/submit_pole_retrace.sh <a1|a2|c|v2>` (stages, traces,
+  compares, runs the check with `--extra-kernel`; outputs `outputs/pole_retrace/<v>/`).
 
 ## Salvaged from ARCHITECTURE_DECISIONS.md / SPICE_FIX_SUMMARY.md (both deleted)
 
