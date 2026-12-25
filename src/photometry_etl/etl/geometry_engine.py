@@ -333,6 +333,26 @@ def orientation_check(iof: np.ndarray, incidence_deg: np.ndarray, emission_deg: 
     return out
 
 
+def kernel_fingerprint() -> dict:
+    """Identity of the SPICE kernel pool as loaded now: sha256 over (resolved path, size)
+    of every loaded kernel in load order, metakernels included. Two runs with the same
+    fingerprint loaded the same files in the same order (kernels are never edited in place;
+    a changed file changes size or path). Used to tie a grind to the registration-gate
+    pilot it was checked with (photometry_etl.etl.registration_gate)."""
+    import hashlib
+    import os
+
+    lines = []
+    for i in range(spiceypy.ktotal("ALL")):
+        f = spiceypy.kdata(i, "ALL")[0]
+        try:
+            size = os.path.getsize(f)
+        except OSError:
+            size = -1
+        lines.append(f"{Path(f).resolve()}\t{size}\n")
+    return {"sha256": hashlib.sha256("".join(lines).encode()).hexdigest(), "n_kernels": len(lines)}
+
+
 def write_orientation_manifest(output_root: str | Path) -> Path:
     """Collect every <image_id>_orientation.json sidecar under output_root into
     output_root/orientation_manifest.csv (one row per image). Downstream builds must use
@@ -664,8 +684,13 @@ class GeometryEngine:
                 return phase
         return "survey"
 
-    def compute_geometry(self, image_file_path: str) -> pd.DataFrame:
+    def compute_geometry(self, image_file_path: str, sample_axis: str | None = None) -> pd.DataFrame:
         """Compute incidence/emission/phase geometry for one calibrated image.
+
+        sample_axis: None (production) takes the column direction from SAMPLE_AXIS_BY_PHASE
+        for the image's phase. A value from SAMPLE_AXES overrides it, for diagnostic traces
+        only (e.g. tracing one image in both column directions); the override is recorded
+        in the orientation metadata as sample_axis_source="override".
 
         Output schema adds four area-related columns (float64, ingredients kept
         separately from the derived values so either projection can be re-audited or
@@ -693,7 +718,15 @@ class GeometryEngine:
         image_id = image_path.stem
         phase_subdir = self._phase_subdir_from_image_path(image_path)
         orientation_phase = self._strict_phase_from_image_path(image_path)
-        sample_axis = sample_axis_for_phase(orientation_phase)  # raises before any SPICE work
+        if sample_axis is None:
+            sample_axis = sample_axis_for_phase(orientation_phase)  # raises before any SPICE work
+            sample_axis_source = "phase_table"
+        else:
+            if sample_axis not in SAMPLE_AXES:
+                raise ValueError(f"sample_axis must be one of {SAMPLE_AXES}, got {sample_axis!r}")
+            sample_axis_source = "override"
+            logging.warning("Sample axis OVERRIDDEN for %s: %s (phase table: %s)", image_id, sample_axis,
+                            SAMPLE_AXIS_BY_PHASE.get(orientation_phase))
         logging.info("Computing geometry for image: %s", image_id)
 
         # GRANULAR ERROR OBSERVABILITY EXTRACTION STAGES
@@ -810,7 +843,10 @@ class GeometryEngine:
         )
         orientation.update(
             image_id=image_id, phase=orientation_phase, sample_axis=sample_axis,
+            sample_axis_source=sample_axis_source,
             expected_verdict="as_is", code_commit=self.code_commit,
+            surface_method=self.surface_intercept_method,
+            kernel_fingerprint=kernel_fingerprint()["sha256"],
         )
         log = logging.info if orientation["status"] == "PASS" else logging.error
         log("Orientation check %s: %s (corr as-is %.3f / x-flip %.3f, IoU %.3f / %.3f, axis %s)",

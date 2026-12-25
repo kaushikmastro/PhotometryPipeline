@@ -96,6 +96,15 @@ def main() -> None:
         logging.info("All HAMO F1B outputs verified. Nothing to do.")
         return
 
+    # Registration gate (crater check), see CLAUDE.md: gate JSON via env REGISTRATION_GATE.
+    from photometry_etl.etl.registration_gate import RegistrationGateError, check_grind
+    try:
+        check_grind(os.environ.get("REGISTRATION_GATE"), worklist, data_root=DATA_ROOT,
+                    metakernel_path=METAKERNEL, surface_method=SURFACE_METHOD)
+    except RegistrationGateError as exc:
+        logging.critical("%s", exc)
+        sys.exit(2)
+
     with multiprocessing.Pool(
         processes=N_WORKERS,
         initializer=_init_worker,

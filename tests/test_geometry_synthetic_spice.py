@@ -337,3 +337,74 @@ def test_mid_exposure_et_rejects_unitless_exposure(engine) -> None:
     label = pvl.loads(f'SPACECRAFT_CLOCK_START_COUNT = "{SCLK_START}"\nEXPOSURE_DURATION = 10.0\nEND')
     with pytest.raises(ValueError, match="EXPOSURE_DURATION"):
         engine._extract_observation_et(label)
+
+
+# ---------------------------------------------------------------------------
+# Sample-axis override (diagnostic direction tests) and kernel fingerprint (registration
+# gate provenance)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("phase", sorted(PHASE_COL0_SIGN))
+def test_sample_axis_override_traces_the_other_direction(engine, tmp_path: Path, phase: str) -> None:
+    """compute_geometry(sample_axis=...) traces the requested column direction whatever the
+    phase table says, and records the override; production calls (None) are unchanged."""
+    other = -PHASE_COL0_SIGN[phase]
+    axis = "col0_minus_x" if other < 0 else "col0_plus_x"
+    truth = _analytic(other)
+    image = _write_image(tmp_path / "images" / phase, "FC21B0000005_11236000000F1B", _scene_iof(truth))
+
+    df = engine.compute_geometry(str(image), sample_axis=axis)
+
+    inc = _engine_grid(df, "incidence")
+    both = truth["hit"] & np.isfinite(inc)
+    np.testing.assert_allclose(inc[both], truth["incidence"][both], rtol=0, atol=ANGLE_ATOL)
+    out = tmp_path / "data" / "geometry" / phase / f"{image.stem}_geometry.parquet"
+    meta = json.loads(pq.read_schema(out).metadata[b"vesta_geometry_orientation"])
+    assert meta["sample_axis"] == axis and meta["sample_axis_source"] == "override"
+
+
+def test_sample_axis_override_rejects_unknown_axis(engine, tmp_path: Path) -> None:
+    image = _write_image(tmp_path / "images" / "survey", "FC21B0000006_11236000000F1B", np.zeros((N_PIX, N_PIX)))
+    with pytest.raises(ValueError, match="sample_axis must be one of"):
+        engine.compute_geometry(str(image), sample_axis="col0_flipped")
+
+
+def test_parquet_records_kernel_fingerprint_and_grind_gate(engine, tmp_path: Path) -> None:
+    """Every parquet carries the fingerprint of the kernel pool it was traced with, and
+    check_grind computes the same fingerprint for a grind with the same metakernel: a gate
+    made from this pilot is accepted, one with another fingerprint is refused."""
+    from photometry_etl.etl import registration_gate as rg
+
+    truth = _analytic(PHASE_COL0_SIGN["survey"])
+    image = _write_image(tmp_path / "images" / "survey", "FC21B0000007_11236000000F1B", _scene_iof(truth))
+    engine.compute_geometry(str(image))
+    out = tmp_path / "data" / "geometry" / "survey" / f"{image.stem}_geometry.parquet"
+    meta = json.loads(pq.read_schema(out).metadata[b"vesta_geometry_orientation"])
+    fp = ge.kernel_fingerprint()
+    assert meta["kernel_fingerprint"] == fp["sha256"] and fp["n_kernels"] >= 6
+    assert meta["sample_axis_source"] == "phase_table" and meta["surface_method"] == "ELLIPSOID"
+    assert meta["code_commit"] == "test"
+
+    prov = rg.common_provenance([meta] * 5)
+    gate = {**rg.gate_verdict([0.5] * 5, [True] * 5), "provenance": {**prov, "surface_method": "DSK/UNPRIORITIZED"}}
+    gp = tmp_path / "gate.json"
+    gp.write_text(json.dumps(gate))
+    images = [str(image)] * (rg.PILOT_MAX_IMAGES + 1)
+    mk = engine.metakernel_path
+    # The grind loads the kernels itself (and kclears afterwards): run it last. Fingerprint
+    # under ELLIPSOID == under DSK here: the method does not change the kernel pool; the DSK
+    # grind path is exercised with surface_method swapped only in require_registration_gate.
+    rg.require_registration_gate(gp, phases={"survey"}, n_images=len(images),
+                                 surface_method="DSK/UNPRIORITIZED", code_commit="test",
+                                 kernel_fingerprint=fp["sha256"])
+    bad = {**gate, "provenance": {**gate["provenance"], "kernel_fingerprint": "0" * 64}}
+    gp.write_text(json.dumps(bad))
+    with pytest.raises(rg.RegistrationGateError, match="kernel_fingerprint"):
+        rg.require_registration_gate(gp, phases={"survey"}, n_images=len(images),
+                                     surface_method="DSK/UNPRIORITIZED", code_commit="test",
+                                     kernel_fingerprint=fp["sha256"])
+    # check_grind itself: loads the grind's kernels fresh and must fingerprint them exactly as
+    # the engine that traced the pilot did (ELLIPSOID, so the verdict is "exempt")
+    r = rg.check_grind(None, images, data_root=tmp_path / "data", metakernel_path=mk,
+                       surface_method="ELLIPSOID")
+    assert r["status"] == "exempt"
+    assert r["kernel_fingerprint"] == fp["sha256"]      # same metakernel -> same fingerprint

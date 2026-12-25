@@ -9,6 +9,7 @@ import pyarrow.parquet as pq
 
 # Absolute package path resolution following formal repository architecture standards
 from photometry_etl.etl.geometry_engine import GeometryEngine, write_orientation_manifest
+from photometry_etl.etl.registration_gate import RegistrationGateError, check_grind
 
 # Thread-isolated storage reference for processing node workers
 _engine_worker = None
@@ -158,6 +159,15 @@ def main():
              "incomplete and trigger an unintended full re-grind. Opt in only for a run "
              "that specifically targets new-schema output."
     )
+    parser.add_argument(
+        "--registration-gate", "--registration_gate",
+        dest="registration_gate",
+        type=str,
+        default=None,
+        help="Gate JSON from scripts/diagnostics/crater_check.py on a pilot of this phase, "
+             "traced with the same kernels and code commit. Required for a DSK grind of more "
+             "than PILOT_MAX_IMAGES (10) images; see CLAUDE.md 'Registration gate'.",
+    )
     args = parser.parse_args()
 
     required_columns = REQUIRED_COLUMNS | AREA_COLUMNS if args.require_area_columns else REQUIRED_COLUMNS
@@ -185,6 +195,16 @@ def main():
     if not worklist:
         logging.info("All outputs verified complete and schema-conforming on target layout. Pipeline finished.")
         return
+
+    # Registration gate (crater check): no DSK grind beyond a pilot without a PASS gate made
+    # with the same phase, kernels and code. Checked before any worker starts.
+    try:
+        check_grind(args.registration_gate, worklist, data_root=args.data_root,
+                    metakernel_path=args.metakernel,
+                    surface_method=SURFACE_METHOD_MAPPING.get(args.mode, "ELLIPSOID"))
+    except RegistrationGateError as exc:
+        logging.critical("%s", exc)
+        sys.exit(2)
 
     # Initialize pool execution context
     with multiprocessing.Pool(
