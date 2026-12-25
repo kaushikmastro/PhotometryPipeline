@@ -304,7 +304,7 @@ def cmd_trace(args) -> int:
     t0 = time.time()
     # data_root has no spice_kernels/, so the engine uses the metakernel given here
     # (default: the same dawn_dynamic.tm the v2 grind preferred); output goes to
-    # <local_root>/<variant>/survey/
+    # <local_root>/<variant>/<phase>/
     eng = GeometryEngine(data_root=out_root, metakernel_path=args.metakernel,
                          surface_intercept_method="DSK/UNPRIORITIZED", output_subdir=args.variant)
     if Path(eng.metakernel_path).resolve() != Path(args.metakernel).resolve():
@@ -343,8 +343,8 @@ def cmd_trace(args) -> int:
     for iid in args.images:
         t1 = time.time()
         img = args.raw_dir / f"{iid}.IMG"
-        if "survey" not in [p.lower() for p in img.parts]:
-            raise ValueError(f"{img}: path must contain a 'survey' component (phase / sample axis)")
+        if args.phase not in [p.lower() for p in img.parts]:
+            raise ValueError(f"{img}: path must contain a '{args.phase}' component (phase / sample axis)")
         et = eng._extract_observation_et(eng._planetaryimage.PDS3Image.open(str(img)).label)
         ets[iid] = et
         err = None
@@ -353,14 +353,15 @@ def cmd_trace(args) -> int:
             err = float(np.abs(np.asarray(spiceypy.pxform("IAU_VESTA", "J2000", et)) - M).max())
             if err > 1e-9:
                 raise RuntimeError(f"{iid}: IAU_VESTA is not the test orientation (err {err:.2e})")
-        df = eng.compute_geometry(str(img))
+        df = eng.compute_geometry(str(img), sample_axis=args.sample_axis)
         done.append({"image_id": iid, "et": et, "rows": len(df), "seconds": time.time() - t1,
-                     "frame_err": err})
+                     "frame_err": err, "sample_axis": args.sample_axis or "phase_table"})
         print(f"traced {iid}: {len(df)} rows in {time.time() - t1:.0f} s", flush=True)
     if ets != ets_pre:
         raise RuntimeError("image epochs changed between the provenance pass and the trace")
     (out_root / args.variant / "retrace_manifest.json").write_text(json.dumps(
-        {"variant": args.variant, "pck": str(args.pck) if args.pck else None,
+        {"variant": args.variant, "phase": args.phase, "sample_axis_override": args.sample_axis,
+         "pck": str(args.pck) if args.pck else None,
          "orientation_pck": str(orient_pck), "orientation": o, "pole_pool": pool,
          "metakernel": str(args.metakernel), "method": "DSK/UNPRIORITIZED", "images": done,
          "et_snapped_to_fc2_ck": snap_log is not None,
@@ -419,7 +420,10 @@ def parse_args(argv=None):
                    help="evaluate each image at the nearest FC2 CK epoch (CK epoch - label ET in [0, 0.3] s, kernel_probe.SNAP_ALLOWED_S); "
                         "needed with dawn_v16.tf + the grv221108 FC2 CK, which has one instant per image")
     t.add_argument("--images", nargs="+", required=True)
-    t.add_argument("--raw-dir", type=Path, required=True, help="contains <id>.IMG/.LBL; path has 'survey'")
+    t.add_argument("--raw-dir", type=Path, required=True, help="contains <id>.IMG/.LBL; path has the phase")
+    t.add_argument("--phase", default="survey", choices=["survey", "hamo", "lamo"])
+    t.add_argument("--sample-axis", default=None, choices=["col0_minus_x", "col0_plus_x"],
+                   help="override the phase table's column direction (direction tests only)")
     t.add_argument("--local-root", type=Path, required=True, help="new output root (node-local)")
     m = sub.add_parser("metakernel")
     m.add_argument("--variant", required=True, choices=sorted(MK_VARIANTS))
