@@ -2,21 +2,29 @@
 
 Everything is built in tmp_path (no /scratch, no network): a leapseconds kernel, a type-1
 SCLK for Dawn (-203), a spherical Vesta (R = 250 km) with a fixed body-fixed TK frame,
-stationary Sun / Vesta / Dawn states in a binary SPK, a fixed camera TK frame, and an IK for
-DAWN_FC2 (-203120) with a 64 x 64 pinhole and getfov() corners in the real FC2 order
+stationary Sun / Vesta / Dawn states in a binary SPK, a CK camera frame (class 3, as in
+dawn_v16.tf) with one near-instant type-2 CK segment per image at SCLK start + 0.200 s (as
+the grv221108 FC2 CK; camera="tk" builds the old class-4 frame for the refusal test), and an
+IK for DAWN_FC2 (-203120) with a 64 x 64 pinhole and getfov() corners in the real FC2 order
 (+X,+Y), (-X,+Y), (-X,-Y), (+X,-Y). A 64 x 64 FITS + detached PDS3 label is the image.
+A small octahedron DSK and its PCK exercise the shape/pole pair guard (registry patched).
 
-Guards (CLAUDE.md, "CRITICAL: pixel-geometry bugs"):
+Guards (CLAUDE.md, "CRITICAL: pixel-geometry bugs" and bug log #1, #13):
   * pixel <-> geometry pairing: per-pixel incidence, emission, phase and range from
     compute_geometry() must equal the analytic ray/sphere values for that (row, col),
-    with column 0 looking toward -X for Survey and +X for HAMO/LAMO.
+    with column 0 looking toward -X in every configured phase (Dec 2026, grv221108).
+  * time: label ET = SCLK start + 0.193 s (ISIS DawnFcCamera CCD clearing) + exposure/2;
+    the engine evaluates at the FC2 CK epoch within 0.02 s of it, and raises (writing
+    nothing) when there is none; a TK camera frame (no FC2 CK) is refused.
+  * kernel set: only the given metakernel is loaded (no dawn_dynamic.tm preference), every
+    kernel is recorded in the parquet metadata, and an unknown DSK/pole pair raises.
   * X-mirror regression: the scene is asymmetric in X (Sun on the camera's +X side), so a
     mirrored column order changes incidence by tens of degrees. The pre-fix
     compute_pixel_rays (bilinear interpolation of getfov corners with column 0 = c0 =
     (+X,+Y)) is replayed and must be caught -- by the corner check, and, with that check
     bypassed, by the analytic comparison and the per-image orientation check.
-  * exposure-time regression: mid-exposure ET = SCLK start + 0.5 * EXPOSURE_DURATION in
-    seconds; the pre-fix code used the millisecond number as seconds (5 s late for 10 ms).
+  * exposure-time regression: EXPOSURE_DURATION is read with its unit (ms -> s);
+    the pre-fix code used the millisecond number as seconds (5 s late for 10 ms).
 
 Every body is stationary (zero velocity) and every frame is fixed, so the default
 LT+S aberration correction changes nothing and the analytic values are exact.
@@ -70,7 +78,58 @@ def _fmt(values) -> str:
     return "\n    ".join(repr(float(v)) for v in np.ravel(values))
 
 
-def _write_kernels(kdir: Path) -> Path:
+# Camera pointing comes from a type-2 CK for DAWN_FC2 (CK id -203120), as in the grv221108
+# set: one short interval per "image". The image label time is SCLK start + 0.193 s +
+# exposure / 2 (ISIS DawnFcCamera); the CK epoch sits CK_OFFSET_S after the SCLK start, so
+# a 10 ms exposure (label time +0.198 s) snaps by +2 ms, inside FC2_CK_MAX_SNAP_S = 0.02 s.
+CK_OFFSET_S = 0.200
+CK_LENGTH_S = 1.0e-4
+SCLK_TICKS_PER_S = 256                # SCLK01_MODULI ( 4294967296 256 ), 1 s per count
+
+
+def _sclk_et(sclk: str) -> float:
+    """ET of a synthetic SCLK string "1/<count>:<tick>" (coefficients 0 0 1, TDB)."""
+    count, tick = sclk.split("/")[1].split(":")
+    return int(count) + int(tick) / SCLK_TICKS_PER_S
+
+
+def _write_ck(path: Path, epochs_et) -> None:
+    """Type-2 CK, DAWN_FC2 (-203120) relative to J2000, constant attitude CAM_TO_J2000,
+    one interval [et, et + CK_LENGTH_S] per epoch."""
+    handle = spiceypy.ckopn(str(path), "synthetic FC2 CK", 0)
+    start = np.array([e * SCLK_TICKS_PER_S for e in epochs_et])
+    stop = start + CK_LENGTH_S * SCLK_TICKS_PER_S
+    quats = np.tile(spiceypy.m2q(np.ascontiguousarray(CAM_TO_J2000.T)), (len(start), 1))   # C-matrix: J2000 -> camera
+    spiceypy.ckw02(handle, float(start[0]), float(stop[-1]), -203120, "J2000", "synthetic",
+                   len(start), start, stop, quats, np.zeros((len(start), 3)),
+                   np.full(len(start), 1.0 / SCLK_TICKS_PER_S))
+    spiceypy.ckcls(handle)
+
+
+def _write_dsk(path: Path, frame: str = "TEST_VESTA_FIXED", center: int = 2000004) -> None:
+    """Octahedron of radius R_KM, type-2 DSK (only for the shape/pole pairing tests)."""
+    v = R_KM * np.array([[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]], float)
+    p = np.array([[1, 3, 5], [3, 2, 5], [2, 4, 5], [4, 1, 5], [3, 1, 6], [2, 3, 6], [4, 2, 6], [1, 4, 6]])
+    spaixd, spaixi = spiceypy.dskmi2(v, p, 5.0, 4, 10000, 1000, 1000, False, 200000)
+    handle = spiceypy.dskopn(str(path), "synthetic", 0)
+    spiceypy.dskw02(handle, center, 1, 2, frame, 1, np.zeros(10), -np.pi, np.pi, -np.pi / 2, np.pi / 2,
+                    0.5 * R_KM, R_KM, ET_SPAN[0], ET_SPAN[1], v, p, spaixd, spaixi)
+    spiceypy.dskcls(handle, True)
+
+
+def _metakernel(kdir: Path, names, name: str = "synthetic.tm") -> Path:
+    mk = kdir / name
+    # one name per line: SPICE text-kernel lines are limited to 132 characters
+    mk.write_text("KPL/MK\n\\begindata\nKERNELS_TO_LOAD = (\n" + "".join(f"  '{n}'\n" for n in names) + ")\n\\begintext\n")
+    return mk
+
+
+BASE_KERNELS = ("lsk.tls", "sclk.tsc", "vesta.tpc", "frames.tf", "fc2.ti", "bodies.bsp", "fc2.bc")
+
+
+def _write_kernels(kdir: Path, camera: str = "ck") -> Path:
+    """camera='ck': TEST_FC2 is a CK frame fed by fc2.bc (production layout); 'tk': a fixed
+    TK frame (the old dawn_v11.tf layout), which the engine must refuse."""
     kdir.mkdir(parents=True, exist_ok=True)
     (kdir / "lsk.tls").write_text(
         "KPL/LSK\n\\begindata\n"
@@ -103,11 +162,14 @@ def _write_kernels(kdir: Path) -> Path:
         "TKFRAME_1400004_UNITS = 'DEGREES'\nTKFRAME_1400004_AXES = ( 3 1 3 )\n"
         "TKFRAME_1400004_ANGLES = ( 25.0 40.0 -70.0 )\n"
         "FRAME_TEST_FC2 = 1400120\nFRAME_1400120_NAME = 'TEST_FC2'\n"
-        "FRAME_1400120_CLASS = 4\nFRAME_1400120_CLASS_ID = 1400120\nFRAME_1400120_CENTER = -203\n"
-        "TKFRAME_1400120_RELATIVE = 'J2000'\nTKFRAME_1400120_SPEC = 'MATRIX'\n"
-        # column-major: the frame's X, Y, Z axes expressed in J2000
-        f"TKFRAME_1400120_MATRIX = ( {_fmt(CAM_TO_J2000.T)} )\n"
-        "\\begintext\n"
+        + ("FRAME_1400120_CLASS = 3\nFRAME_1400120_CLASS_ID = -203120\nFRAME_1400120_CENTER = -203\n"
+           "CK_-203120_SCLK = -203\nCK_-203120_SPK = -203\n"
+           if camera == "ck" else
+           "FRAME_1400120_CLASS = 4\nFRAME_1400120_CLASS_ID = 1400120\nFRAME_1400120_CENTER = -203\n"
+           "TKFRAME_1400120_RELATIVE = 'J2000'\nTKFRAME_1400120_SPEC = 'MATRIX'\n"
+           # column-major: the frame's X, Y, Z axes expressed in J2000
+           f"TKFRAME_1400120_MATRIX = ( {_fmt(CAM_TO_J2000.T)} )\n")
+        + "\\begintext\n"
     )
     (kdir / "fc2.ti").write_text(
         "KPL/IK\n\\begindata\n"
@@ -125,10 +187,8 @@ def _write_kernels(kdir: Path) -> Path:
         spiceypy.spkw08(handle, body, centre, "J2000", ET_SPAN[0], ET_SPAN[1], f"synthetic {body}",
                         1, 2, states, ET_SPAN[0], ET_SPAN[1] - ET_SPAN[0])
     spiceypy.spkcls(handle)
-    mk = kdir / "synthetic.tm"
-    names = ("lsk.tls", "sclk.tsc", "vesta.tpc", "frames.tf", "fc2.ti", "bodies.bsp")
-    mk.write_text("KPL/MK\n\\begindata\nKERNELS_TO_LOAD = ( " + " ".join(f"'{n}'" for n in names) + " )\n\\begintext\n")
-    return mk
+    _write_ck(kdir / "fc2.bc", [_sclk_et(SCLK_START) + CK_OFFSET_S])
+    return _metakernel(kdir, BASE_KERNELS)
 
 
 @pytest.fixture
@@ -142,8 +202,13 @@ def engine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         data_root=tmp_path / "data", metakernel_path=mk, surface_intercept_method="ELLIPSOID",
         output_subdir="geometry", body_fixed_frame="TEST_VESTA_FIXED", f_solar=F_SOLAR,
     )
-    # The synthetic kernels themselves: camera frame and FOV corner order as intended.
-    np.testing.assert_allclose(spiceypy.pxform("TEST_FC2", "J2000", 0.0), CAM_TO_J2000, atol=1e-15)
+    # The synthetic kernels themselves: camera frame (from the CK, at its epoch; nowhere
+    # else) and FOV corner order as intended.
+    t_ck = _sclk_et(SCLK_START) + CK_OFFSET_S
+    assert spiceypy.scs2e(-203, SCLK_START) == _sclk_et(SCLK_START)     # tick arithmetic of _write_ck
+    np.testing.assert_allclose(spiceypy.pxform("TEST_FC2", "J2000", t_ck), CAM_TO_J2000, atol=1e-15)
+    with pytest.raises(spiceypy.utils.exceptions.SpiceyError):
+        spiceypy.pxform("TEST_FC2", "J2000", t_ck - 0.05)
     signs = [tuple(np.sign(b[:2]).astype(int)) for b in np.asarray(eng.bounds)]
     assert signs == [(1, 1), (-1, 1), (-1, -1), (1, -1)]     # real DAWN_FC2 getfov order
     yield eng
@@ -186,7 +251,8 @@ def _analytic(col0_sign: float) -> dict[str, np.ndarray]:
     }
 
 
-def _write_image(img_dir: Path, image_id: str, iof: np.ndarray, exposure: str = "10.000 <millisecond>") -> Path:
+def _write_image(img_dir: Path, image_id: str, iof: np.ndarray, exposure: str = "10.000 <millisecond>",
+                 sclk: str = SCLK_START) -> Path:
     """FITS + detached PDS3 label. Radiance chosen so calibrate_iof_data returns `iof`."""
     img_dir.mkdir(parents=True, exist_ok=True)
     sun = spiceypy.spkpos("SUN", 0.0, "J2000", "NONE", "VESTA")[0]
@@ -195,7 +261,7 @@ def _write_image(img_dir: Path, image_id: str, iof: np.ndarray, exposure: str = 
     path = img_dir / f"{image_id}.FIT"
     fits.PrimaryHDU(radiance).writeto(path)
     path.with_suffix(".LBL").write_text(
-        f'PDS_VERSION_ID = PDS3\nSPACECRAFT_CLOCK_START_COUNT = "{SCLK_START}"\n'
+        f'PDS_VERSION_ID = PDS3\nSPACECRAFT_CLOCK_START_COUNT = "{sclk}"\n'
         f"EXPOSURE_DURATION = {exposure}\nEND\n"
     )
     return path
@@ -214,10 +280,11 @@ def _engine_grid(df, col: str) -> np.ndarray:
     return g
 
 
-# Expected column-0 direction per phase, pinned from the Oct 2026 DSK pilots (CLAUDE.md):
-# Survey col 0 -> -X (IK layout); HAMO / LAMO col 0 -> +X. Hard-coded here on purpose (not
+# Expected column-0 direction per phase: -X (IK layout) for every phase, from the Dec 2026
+# direction test with the grv221108 kernels (CLAUDE.md bug log #4; the Oct 2026 +X for
+# HAMO/LAMO came from the misregistered old kernel set). Hard-coded here on purpose (not
 # read from SAMPLE_AXIS_BY_PHASE), so a change to that table has to change this test too.
-PHASE_COL0_SIGN = {"survey": -1.0, "hamo": +1.0, "lamo": +1.0}
+PHASE_COL0_SIGN = {"survey": -1.0, "hamo": -1.0, "lamo": -1.0}
 
 # Tolerances (from the arithmetic):
 #  * range_km (float64). With LT+S, SPICE forms the observer->target vector through the
@@ -327,10 +394,96 @@ def test_unconfigured_phase_raises_before_spice(engine, tmp_path: Path) -> None:
     [("10.000 <millisecond>", 0.005), ("250.0 <ms>", 0.125), ("2.0 <s>", 1.0)],
 )
 def test_mid_exposure_et_converts_milliseconds(engine, exposure: str, half_exposure_s: float) -> None:
+    """Label time = SCLK start + 0.193 s (CCD clearing, ISIS DawnFcCamera) + exposure / 2 in
+    seconds. Pre-fix: no 0.193 s, and before Oct 2026 the ms number read as seconds."""
     label = pvl.loads(f'SPACECRAFT_CLOCK_START_COUNT = "{SCLK_START}"\nEXPOSURE_DURATION = {exposure}\nEND')
     start = spiceypy.scs2e(-203, SCLK_START)
-    et = engine._extract_observation_et(label)
-    assert et - start == pytest.approx(half_exposure_s, abs=1e-6)
+    et = engine._label_mid_exposure_et(label)
+    assert et - start == pytest.approx(0.193 + half_exposure_s, abs=1e-6)
+
+
+def _label(exposure: str = "10.000 <millisecond>", sclk: str = SCLK_START):
+    return pvl.loads(f'SPACECRAFT_CLOCK_START_COUNT = "{sclk}"\nEXPOSURE_DURATION = {exposure}\nEND')
+
+
+def test_observation_epoch_is_the_fc2_ck_epoch_near_the_isis_time(engine) -> None:
+    """Time offset: the image is traced at the CK epoch nearest SCLK start + 0.193 s +
+    exposure/2. Here that time is start + 0.198 s and the CK epoch start + 0.200 s: snap
+    +2 ms. Old code: start + 0.005 s (no clearing delay, no CK)."""
+    start = spiceypy.scs2e(-203, SCLK_START)
+    ep = engine.observation_epoch(_label(), "img")
+    assert ep["et_label"] - start == pytest.approx(0.198, abs=1e-6)
+    assert ep["et"] - start == pytest.approx(CK_OFFSET_S, abs=1e-6)
+    assert ep["ck_snap_s"] == pytest.approx(0.002, abs=1e-6)
+    assert engine._extract_observation_et(_label()) - start == pytest.approx(CK_OFFSET_S, abs=1e-6)
+
+
+@pytest.mark.parametrize(("exposure", "sclk", "why"), [
+    ("100.000 <millisecond>", SCLK_START, "label time 0.243 s: CK epoch -0.043 s away (> 0.02 s)"),
+    ("10.000 <millisecond>", "1/0360001000:000", "no CK epoch within 1000 s"),
+])
+def test_image_without_fc2_ck_epoch_raises_and_writes_nothing(engine, tmp_path: Path, exposure, sclk, why) -> None:
+    """Missing CK: no silent fallback to other pointing. The image is refused before any
+    geometry is written."""
+    with pytest.raises(ge.FC2PointingUnavailable, match="no FC2 pointing"):
+        engine.observation_epoch(_label(exposure, sclk), "img")
+    truth = _analytic(PHASE_COL0_SIGN["survey"])
+    image = _write_image(tmp_path / "images" / "survey", "FC21B0000009_11236000000F1B", _scene_iof(truth),
+                         exposure=exposure, sclk=sclk)
+    with pytest.raises(ge.FC2PointingUnavailable):
+        engine.compute_geometry(str(image))
+    assert not list((tmp_path / "data").rglob("*_geometry.parquet")), why
+
+
+def test_tk_camera_frame_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A fixed (TK) camera frame, as in dawn_v11.tf, would take its pointing from the
+    spacecraft CK: the engine refuses it at start."""
+    kdir = tmp_path / "kernels"
+    mk = _write_kernels(kdir, camera="tk")
+    monkeypatch.chdir(kdir)
+    spiceypy.kclear()
+    try:
+        with pytest.raises(ge.KernelSetError, match="not 3 \\(CK\\)"):
+            ge.GeometryEngine(data_root=tmp_path / "data", metakernel_path=mk, output_subdir="geometry",
+                              body_fixed_frame="TEST_VESTA_FIXED", f_solar=F_SOLAR)
+    finally:
+        gc.collect()
+        spiceypy.kclear()
+
+
+def test_engine_loads_only_the_given_metakernel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No folder scan: a <data_root>/spice_kernels/dawn_dynamic.tm is ignored (the old
+    engine preferred it)."""
+    kdir = tmp_path / "kernels"
+    mk = _write_kernels(kdir)
+    monkeypatch.chdir(kdir)
+    dyn = tmp_path / "data" / "spice_kernels" / "dawn_dynamic.tm"
+    dyn.parent.mkdir(parents=True)
+    dyn.write_text("KPL/MK\n\\begindata\nKERNELS_TO_LOAD = ( 'does_not_exist.bsp' )\n\\begintext\n")
+    spiceypy.kclear()
+    try:
+        eng = ge.GeometryEngine(data_root=tmp_path / "data", metakernel_path=mk, output_subdir="geometry",
+                                body_fixed_frame="TEST_VESTA_FIXED", f_solar=F_SOLAR)
+        assert eng.metakernel_path == mk
+        assert eng.kernel_set["kernels"] == list(BASE_KERNELS)
+        del eng
+    finally:
+        gc.collect()
+        spiceypy.kclear()
+
+
+def test_parquet_records_kernels_and_epoch(engine, tmp_path: Path) -> None:
+    truth = _analytic(PHASE_COL0_SIGN["survey"])
+    image = _write_image(tmp_path / "images" / "survey", "FC21B0000010_11236000000F1B", _scene_iof(truth))
+    engine.compute_geometry(str(image))
+    out = tmp_path / "data" / "geometry" / "survey" / f"{image.stem}_geometry.parquet"
+    meta = json.loads(pq.read_schema(out).metadata[b"vesta_geometry_orientation"])
+    assert meta["kernels"] == list(BASE_KERNELS)              # every kernel, in load order
+    assert meta["metakernel_sha256"] == ge.sha256_file(engine.metakernel_path)
+    assert meta["shape_pole_pair"] is None                    # ELLIPSOID: no DSK
+    assert meta["ck_snap_s"] == pytest.approx(0.002, abs=1e-6)
+    assert meta["et"] - meta["et_label"] == pytest.approx(0.002, abs=1e-6)
+    assert "0.193" in meta["time_rule"]
 
 
 def test_mid_exposure_et_rejects_unitless_exposure(engine) -> None:
@@ -408,3 +561,86 @@ def test_parquet_records_kernel_fingerprint_and_grind_gate(engine, tmp_path: Pat
                        surface_method="ELLIPSOID")
     assert r["status"] == "exempt"
     assert r["kernel_fingerprint"] == fp["sha256"]      # same metakernel -> same fingerprint
+
+
+# ---------------------------------------------------------------------------
+# Shape / pole pairing (bug #1: DSK 110825 with pck00010 was misregistered by ~12 km)
+# ---------------------------------------------------------------------------
+def _pole(dec: float = 40.0, extra: str = "") -> str:
+    return ("KPL/PCK\n\\begindata\nBODY2000004_POLE_RA = ( 300.0 0.0 0.0 )\n"
+            f"BODY2000004_POLE_DEC = ( {dec} 0.0 0.0 )\nBODY2000004_PM = ( 10.0 1617.0 0.0 )\n{extra}\\begintext\n")
+
+
+PAIR_CASES = {
+    # name: (kernels after BASE_KERNELS, error match or None)
+    "known_pair": (["shape.bds", "pole.tpc"], None),
+    "comment_only_mention_after": (["shape.bds", "pole.tpc", "comment.tf"], None),
+    "unknown_dsk": (["shape.bds", "pole.tpc"], "not a known shape/pole pair"),
+    "other_pole_file": (["shape.bds", "pole2.tpc"], "which is not loaded"),
+    "override_after_pole": (["shape.bds", "pole.tpc", "override.tpc"], "assigns"),
+    "extra_coefficient_before": (["nut.tpc", "shape.bds", "pole.tpc"], "is not the pole file's"),
+    "two_dsks": (["shape.bds", "shape2.bds", "pole.tpc"], "exactly one"),
+    "dsk_in_other_frame": (["shape_j2000.bds", "pole.tpc"], "frame"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(PAIR_CASES))
+def test_shape_pole_pair_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    """DSK mode starts only with exactly one DSK and its own pole/PM file, with nothing else
+    setting the Vesta orientation. The old engine started with any combination."""
+    kdir = tmp_path / "kernels"
+    _write_kernels(kdir)
+    spiceypy.furnsh(str(kdir / "frames.tf"))       # dskw02 maps the frame name to its ID
+    try:
+        _write_dsk(kdir / "shape.bds")
+        _write_dsk(kdir / "shape2.bds")
+        _write_dsk(kdir / "shape_j2000.bds", frame="J2000")
+    finally:
+        spiceypy.kclear()
+    (kdir / "pole.tpc").write_text(_pole())
+    (kdir / "pole2.tpc").write_text(_pole(dec=41.0))
+    (kdir / "override.tpc").write_text("KPL/PCK\n\\begindata\nBODY2000004_POLE_DEC = ( 41.0 0.0 0.0 )\n\\begintext\n")
+    (kdir / "nut.tpc").write_text("KPL/PCK\n\\begindata\nBODY2000004_NUT_PREC_RA = ( 0.001 )\n\\begintext\n")
+    (kdir / "comment.tf").write_text("KPL/FK\n\\begintext\nBODY2000004_POLE_RA = ( 1.0 ) is set in the PCK\n"
+                                     "\\begindata\nFRAME_UNUSED_X = 1\n\\begintext\n")
+    extra, match = PAIR_CASES[case]
+    mk = _metakernel(kdir, list(BASE_KERNELS) + extra, name=f"{case}.tm")
+    if case != "unknown_dsk":
+        reg = {ge.sha256_file(kdir / d): {"dsk": d, "pck": "pole.tpc", "pck_sha256": ge.sha256_file(kdir / "pole.tpc")}
+               for d in ("shape.bds", "shape2.bds", "shape_j2000.bds")}
+        monkeypatch.setattr(ge, "KNOWN_SHAPE_POLE_PAIRS", reg)
+    monkeypatch.chdir(kdir)
+    spiceypy.kclear()
+    try:
+        make = lambda: ge.GeometryEngine(  # noqa: E731
+            data_root=tmp_path / "data", metakernel_path=mk, surface_intercept_method="DSK/UNPRIORITIZED",
+            output_subdir="geometry", body_fixed_frame="TEST_VESTA_FIXED", f_solar=F_SOLAR)
+        if match is None:
+            eng = make()
+            assert eng.shape_pole_pair["dsk"] == "shape.bds" and eng.shape_pole_pair["pck"] == "pole.tpc"
+            assert eng.kernel_set["shape_pole_pair"] == eng.shape_pole_pair
+            del eng
+        else:
+            with pytest.raises(ge.KernelSetError, match=match):
+                make()
+    finally:
+        gc.collect()
+        spiceypy.kclear()
+
+
+def test_known_pairs_registry_is_the_grv221108_set() -> None:
+    """The only allowed production pair: SPC shape icq0256 with the grv221108 pole/PM file.
+    The 110825 DSK (sha256 b9c3c81a...) is deliberately not registered."""
+    assert set(ge.KNOWN_SHAPE_POLE_PAIRS) == {"4633618bac42487387a921b37d72a7dc1de491da63a779b0940260178d78e512"}
+    (pair,) = ge.KNOWN_SHAPE_POLE_PAIRS.values()
+    assert pair["dsk"] == "dawn_vesta_grv_icq0256_v1.bds" and pair["pck"] == "dawn_vesta_grv221108_v1.tpc"
+    assert not any(k.startswith("b9c3c81a") for k in ge.KNOWN_SHAPE_POLE_PAIRS)
+
+
+def test_text_kernel_assignments_parses_data_blocks_only(tmp_path: Path) -> None:
+    p = tmp_path / "k.tpc"
+    p.write_text("KPL/PCK\n\\begintext\nBODY2000004_PM = ( 1 )\n\\begindata\n"
+                 "BODY2000004_PM = ( 284.64\n   1617.33  5.2D-12 )\nNAME = 'it''s'\nLIST = ( 1 )\nLIST += ( 2 3 )\n"
+                 "\\begintext\nBODY2000004_POLE_RA = ( 9 )\n")
+    a = ge.text_kernel_assignments(p)
+    assert a == {"BODY2000004_PM": [284.64, 1617.33, 5.2e-12], "NAME": ["it's"], "LIST": [1.0, 2.0, 3.0]}

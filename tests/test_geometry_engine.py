@@ -268,7 +268,7 @@ def test_compute_projected_area_km2_nan_inputs_propagate() -> None:
 
 
 @pytest.mark.parametrize(
-    ("phase", "axis"), [("survey", "col0_minus_x"), ("hamo", "col0_plus_x"), ("lamo", "col0_plus_x")]
+    ("phase", "axis"), [("survey", "col0_minus_x"), ("hamo", "col0_minus_x"), ("lamo", "col0_minus_x")]
 )
 def test_sample_axis_for_configured_phases(phase: str, axis: str) -> None:
     assert sample_axis_for_phase(phase) == axis
@@ -357,7 +357,9 @@ _V1_ROOT = Path(os.environ.get("GEOMETRY_V1_ROOT", _REPO / "data/geometry/gaskel
 _ORIENTATION_CONTROLS = [
     # Survey: correct only with the new mapping (col0_minus_x) -> v2 product.
     ("survey", "FC21B0006203_11236015531F1B", _V2_ROOT),
-    # HAMO / LAMO: correct with the old mapping (col0_plus_x), which the v1 products used.
+    # HAMO / LAMO: the v1 products (old kernel set, col0_plus_x) pass on themselves. This pins
+    # those old products, not the current table: with the grv221108 kernels HAMO/LAMO are
+    # col0_minus_x (Dec 2026 direction test, CLAUDE.md bug log #4).
     ("hamo", "FC21B0009251_11277030017F1G", _V1_ROOT),
     ("lamo", "FC21B3021977_12071112848F1C", _V1_ROOT),
 ]
