@@ -139,6 +139,9 @@ overridable with `GEOMETRY_V2_ROOT` / `GEOMETRY_V1_ROOT`).
 **Pole / registration check (Dec 2026): STOP.** Survey v2 interior topography sits ~12 km
 (median 47 px) from where the geometry puts it; a common rotation matches the Dawn revised
 pole tilt. A re-trace with that pole cuts it to ~8 px but does not pass the test (Dec 23).
+Dec 24: the Dawn gravity-team kernel set grv221108 (FK v16, FC2 CK, orbit, PCK, DSK icq0256)
+registers to 0.12 px (variant e; self-consistent, not independent: the DSK is SPC from the
+same images); the FC2 CK alone does not (variant d, 7.9 px). Still STOP: e is not in the engine.
 Details under "Survey v2: frame, version letters, ratio maps, pole check" below.
 
 ## CRITICAL: Hapke macroscopic-roughness bug (Oct 2026)
@@ -883,16 +886,87 @@ job 27098060; tests `tests/test_check_registration.py`). Verdict by the rules fi
   | a1 | 8.2 px | 0.79 | 0.83 | 10/10 | 0.44 deg, p 3e-5; tilt -0.31, +0.28; spin -0.15 +- 0.08 |
   | a2 | 14.7 px | 0.73 | 0.79 | 10/10 | 0.94 deg, p 6e-9; spin -0.84 |
   | c | 7.8 px | 0.76 | 0.79 | 10/10 | 0.63 deg, p 8e-7; spin -0.50 |
+  | d (Dec 24) | 7.9 px | 0.79 | 0.83 | 10/10 | 0.47 deg, p 7e-6; tilt -0.33, +0.30; spin -0.16 +- 0.08 |
+  | **e (Dec 24)** | **0.12 px** | 0.83 | 0.81 | 10/10 | **0.007 deg, p 0.90**; tilt +0.007, +0.002; spin -0.002 +- 0.005; offset (-0.01, 0.01) +- 0.09 px |
+  | v2, 10 new img | 45.7 px (accepted only) | 0.20 | — | 5/10 | no verdict (< 10 accepted) |
+  | **e, 10 new img** | **0.16 px** (max 0.26) | 0.89 | — | 10/10 | 0.024 deg, p 0.006 but 0.20 px rms (< 1 px: not significant by the rule); offset (-0.01, 0.20) px |
+  | **e, all 20** | **0.12 px** (max 0.34) | 0.85 | — | 20/20 | 0.016 deg, p 0.02, 0.15 px rms; spin -0.004 +- 0.003 |
 
-  All variants also leave a common camera-frame offset of about (-0.5, -3.3) px. **No variant
-  passes** (median <= 3 px and no significant rotation), although every one raises the peaks a
-  lot and recovers all 5 held-out images. a1 is best: in its 3 images with an accepted limb,
+  New images (job 27110539, `.tmp/pole_check/images_new10.txt`): 10 Survey images with a limb,
+  none among the 28 of the check (FC21B0004995/6297/6544 F1B, 4350/4767 F1C, 4523/4657/4670
+  F1D, 3937/3947 F1F); outputs `outputs/pole_retrace/{v2_new10,e_new10,e_new10_all}/`, geometry
+  `geometry/pole_retrace_grv_20261223/e_new10/`. In e, 7 of the 20 have an accepted limb fit,
+  all within 0.9 px except FC21B0006544 (1.8 px). The rotation that remains is detectable but
+  ~0.02 deg (0.15-0.20 px), far below the rule's 1 px floor.
+
+  (d, e: kernel-set variants, see "Kernel test d/e" below.) a1, a2, c and d also leave a common
+  camera-frame offset of about (-0.5, -3.3) px. **Only e passes** (median <= 3 px and no
+  significant rotation); the others raise the peaks a lot and recover all 5 held-out images
+  but stay at 8-15 px. Among the PCK variants a1 is best: in its 3 images with an accepted limb,
   limb and interior agree to 1-4 px, so its remaining shift looks like pointing, which a PCK
   cannot fix; in a2 and c they still differ by 6-10 px. Per-pixel change vs v2 (pooled, 10 images): |di|
   median 6.3-6.6 deg, p90 17-18 deg; |de| the same; phase unchanged. So the ~12 km shift
   changes per-pixel i, e a lot (1.7 km facets). The effect on binned fits is not measured.
+- **Kernel test d/e** (Dec 24; `scripts/diagnostics/kernel_probe.py`, job 27098808, rerun
+  27105915; re-traces 27098809/10; tests `tests/test_kernel_probe.py`).
+  - What `dawn_dynamic.tm` loads (every Survey v2 trace): naif0012.tls, de421.bsp,
+    sb_vesta_nav_120628.bsp, DAWN_203_SCLKSCET.00091.tsc, pck00010.tpc, dawn_ceres_v00.tf,
+    **dawn_v11.tf**, dawn_vesta_v00.tf (VESTA_FIXED only), dawn_fc_v02.ti + 3 other IKs, the
+    spk/dawn_rec_*.bsp, ~280 ck/dawn_sc_*.bc and one DSK (110825). **Not** the FC2 CK
+    `dawn_fc2_110723_120725_grv221108_v1.bc`, although it sits in `spice_kernels/`.
+  - DAWN_FC2 (-203120) is **class 4** (fixed TK offset from DAWN_SPACECRAFT) in dawn_v11.tf
+    and **class 3** (CK) in dawn_v16.tf. So under dawn_dynamic.tm the FC2 CK cannot be used:
+    adding it changes pxform DAWN_FC2 -> J2000 by exactly 0.0, both at our ETs and at the
+    CK's own epochs. With v16 and no FC2 CK, pxform fails (NOFRAMECONNECT).
+  - The FC2 CK (type 2, relative to J2000, 2011-07-23 to 2012-07-24) holds one near-instant
+    per image, **+0.193 to +0.204 s after our mid-exposure ET** (about the SCLK stop count). It
+    covers none of the 1,094 catalog ETs exactly, so d/e evaluate each image at that CK epoch
+    (`--snap-et-to-fc2-ck`; `kernel_probe.snap_engine_et_to_fc2_ck` shadows the engine
+    instance's `_extract_observation_et`, raises unless CK epoch - ET is in
+    `SNAP_ALLOWED_S` = [0, 0.3] s). The shift alone moves pointing and orbit by ~0.05 px.
+  - At the CK epochs the grv FC2 pointing differs from ours (s/c CK x v11 TK) by median
+    **1.3 px** (0.4-2.5 px over the 20 images, mostly about (-1.1, -0.5) camera px; twist
+    <= 0.13 px at the edge);
+    its FC2-to-s/c alignment differs from v11's by median 0.9 px (max 2.8) over its whole
+    coverage. The grv Dawn orbit (Vesta-centred) differs from ours by median 0.50 km = 1.7 px;
+    sb_vesta_grv_221108.bsp changes nothing (0 px).
+  - Variants (own metakernel each, `geometry/pole_retrace_grv_20261223/mk/retrace_{d,e}.tm`,
+    built by `pole_retrace.py metakernel` from dawn_dynamic.tm: dawn_v11.tf replaced by
+    dawn_v16.tf in place, exactly one DSK). Kernels from naif.jpl.nasa.gov
+    `pub/naif/DAWN/kernels/` in `/scratch/kaushim07/vesta_data/spice_kernels_grv221108/`
+    (fk/dawn_v16.tf, pck/dawn_vesta_grv221108_v1.tpc, spk/dawn_grv_110723_120725_221108_v1.bsp,
+    dsk/dawn_vesta_grv_icq0256_v1.bds, + spk/sb_vesta_grv_221108.bsp; the FC2 CK there is
+    byte-identical to the local one). Sources checked per image (`provenance` in each
+    `retrace_manifest.json`):
+    d = old DSK 110825 + a1 pole + dawn_v16.tf + FC2 CK: orbit dawn_rec_110802-110831_110922_v1.bsp,
+    Vesta sb_vesta_nav_120628.bsp, pole vesta_pole_test_a1.tpc, FC2 pointing the grv CK.
+    e = the whole grv221108 set: orbit dawn_grv_110723_120725_221108_v1.bsp, Vesta
+    sb_vesta_grv_221108.bsp, pole/PM dawn_vesta_grv221108_v1.tpc (pole rates + nutation; the
+    pool check compares every orientation coefficient both ways), DSK icq0256 (labelled
+    IAU_VESTA, 786,432 plates, built with that PCK), FC2 pointing the grv CK.
+  - Result (table above): **d = a1 within 0.3 px** (7.9 px, rotation 0.47 deg, p 7e-6): the grv
+    FC2 pointing (1.3 px different) does not carry the 8 px. **e = 0.12 px, all 10 accepted,
+    no rotation (0.007 deg, p 0.90), offset 0**; its 2 accepted limb fits are off by 0.5 and 0.4 px. |di|, |de| vs v2
+    median 6.9 / 7.1 deg, p90 19 deg. The 8 px therefore sit in the old DSK/PCK/orbit
+    combination; which kernel of the set matters is untested (a variant with only the grv
+    PCK + DSK would tell). On 10 new images e also passes (0.16 px; all 20 together 0.12 px,
+    20/20 accepted; |di|, |de| vs v2 median 6.9 / 6.8 deg).
+  - **Caveat: not an independent check.** icq0256 is an SPC shape solved from these FC images
+    with the same grv orbit and pointing, so e's 0.12 px shows that the set is self-consistent;
+    no Survey image is truly held out from the shape.
+  - Run: `sbatch scripts/submit/submit_kernel_probe.sh <images>` (writes the d/e metakernels,
+    `outputs/pole_retrace/kernel_probe_<job>.json`); `SNAP=1 sbatch -J retrace_<n>
+    scripts/submit/submit_pole_retrace_mk.sh <n> <metakernel> <orientation pck> <images>
+    [<earlier traced dir>]` (trace, i/e compare, geometry copied to scratch first, then the check;
+    with an earlier dir also the combined check into `outputs/pole_retrace/<n>_all/`, refused
+    if the image sets overlap or the earlier manifest differs). Provenance runs before the
+    trace under a 900 s watchdog: on Dec 24 a run hung > 2 h after tracing (Lustre) and lost
+    its geometry.
 - The 110825 DSK is built in a frame with about the Dawn revised pole and a prime meridian
-  ~2.2 deg from pck00010's (a1). **Do not rebuild until the remaining 8 px are understood.**
+  ~2.2 deg from pck00010's (a1). The remaining 8 px of a1 are not FC2 pointing (variant d) and
+  vanish with the full grv221108 set (e). **Still no rebuild:** e needs ET snapping and the
+  kernel set in the engine, FC2 CK coverage for every image (the grv CK has no epoch for some
+  images, e.g. early HAMO) and a passing registration pilot.
 - HAMO/LAMO: every grind loads `dawn_dynamic.tm`, whose only Vesta PCK is pck00010 (also in the
   2026-06-16 backup; the June HAMO/LAMO logs show this metakernel). They use the same DSK and
   PCK, so the same frame error is expected there. Untested. `dawn_2007_v01.tm` names a mission

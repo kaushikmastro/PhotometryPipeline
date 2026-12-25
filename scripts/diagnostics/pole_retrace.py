@@ -171,44 +171,202 @@ def cmd_verify(args) -> int:
     return 0
 
 
+GRV_DIR = DATA_ROOT / "spice_kernels_grv221108"
+RETRACE_PCK_DIR = DATA_ROOT / "geometry/pole_retrace_20261223/pck"
+OLD_FK, OLD_DSK = "$SPICE/dawn_v11.tf", "$SPICE/vesta_gaskell_256_110825.bds"
+FC2_CK = "dawn_fc2_110723_120725_grv221108_v1.bc"
+# Kernels appended (loaded last, so they win) per metakernel variant; dawn_v11.tf -> dawn_v16.tf
+MK_VARIANTS = {
+    # old DSK + a1 pole + new FK + FC2 CK (the local copy, byte-identical to NAIF's)
+    "d": {"drop": [], "append": [f"$SPICE/{FC2_CK}", "$RT/vesta_pole_test_a1.tpc"]},
+    # the full gravity-team set: FK, CK, SPKs (Dawn orbit, Vesta ephemeris), PCK, DSK
+    "e": {"drop": [OLD_DSK],
+          "append": [f"$GRV/{FC2_CK}", "$GRV/dawn_grv_110723_120725_221108_v1.bsp",
+                     "$GRV/sb_vesta_grv_221108.bsp", "$GRV/dawn_vesta_grv221108_v1.tpc",
+                     "$GRV/dawn_vesta_grv_icq0256_v1.bds"]},
+}
+
+
+def build_metakernel(src_text: str, variant: str, grv_dir: Path = GRV_DIR,
+                     rt_dir: Path = RETRACE_PCK_DIR) -> str:
+    """dawn_dynamic.tm with dawn_v11.tf replaced by dawn_v16.tf (FC2 a CK frame) and the
+    variant's kernels dropped / appended. Exactly one DSK in the result."""
+    import kernel_probe as kp
+    paths, symbols, kernels = kp.parse_metakernel(src_text)
+    if symbols != ["SPICE"] or len(paths) != 1:
+        raise ValueError(f"unexpected PATH_SYMBOLS/PATH_VALUES {symbols} {paths}")
+    if kernels.count(OLD_FK) != 1 or kernels.count(OLD_DSK) != 1:
+        raise ValueError("source metakernel must list dawn_v11.tf and the 110825 DSK exactly once")
+    if [k for k in kernels if k.endswith(".bds")] != [OLD_DSK]:
+        raise ValueError("source metakernel lists another DSK")
+    if any(FC2_CK in k for k in kernels):
+        raise ValueError("source metakernel already lists the FC2 CK")
+    v = MK_VARIANTS[variant]
+    ks = ["$GRV/dawn_v16.tf" if k == OLD_FK else k for k in kernels if k not in v["drop"]]
+    ks += v["append"]
+    if len([k for k in ks if k.endswith(".bds")]) != 1:
+        raise ValueError(f"variant {variant}: not exactly one DSK")
+    vals = [paths[0], str(grv_dir), str(rt_dir)]
+    if max(len(x) for x in vals + ks) > 78:
+        raise ValueError("a metakernel string is too long for one line")
+    q = lambda xs: ",\n".join(f"  '{x}'" for x in xs)
+    return (f"KPL/MK\n\n\\begintext\n\nPole re-trace variant {variant} (pole_retrace.py metakernel): "
+            "dawn_dynamic.tm with dawn_v11.tf -> dawn_v16.tf,\n"
+            f"dropped {v['drop']}, appended (loaded last) {v['append']}.\n\n"
+            f"\\begindata\n\nPATH_VALUES = (\n{q(vals)}\n)\nPATH_SYMBOLS = ( 'SPICE', 'GRV', 'RT' )\n"
+            f"KERNELS_TO_LOAD = (\n{q(ks)}\n)\n\n\\begintext\n")
+
+
+def cmd_metakernel(args) -> int:
+    txt = build_metakernel(METAKERNEL.read_text(), args.variant)
+    _, _, ks = __import__("kernel_probe").parse_metakernel(txt)
+    for k in ks:      # every file must exist before a 50-minute job finds out
+        f = Path(k.replace("$SPICE", str(SPICE_DIR)).replace("$GRV", str(GRV_DIR))
+                 .replace("$RT", str(RETRACE_PCK_DIR)))
+        if not f.is_file():
+            raise FileNotFoundError(f)
+    if args.output.exists() and args.output.read_text() != txt:
+        raise FileExistsError(f"{args.output} exists with different content; not overwriting")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(txt)
+    print(f"wrote {args.output}: {len(ks)} kernels; DSK {[k for k in ks if k.endswith('.bds')]}")
+    return 0
+
+
+PROVENANCE_TIMEOUT_S = 900    # see cmd_trace
+
+
+# LONG_AXIS is left out: pck00010 defines it, the test PCKs do not, and SPICE does not use
+# it for the body-fixed frame (pck00010's own comments)
+ORIENTATION_KEYS = {"POLE_RA", "POLE_DEC", "PM", "CONSTANTS_REF_FRAME", "CONSTANTS_JED_EPOCH"}
+
+
+def is_orientation_key(key: str) -> bool:
+    """BODY2000004_<key> affects the IAU_VESTA frame (radii, GM, LONG_AXIS do not)."""
+    return key.upper() in ORIENTATION_KEYS or key.upper().startswith("NUT_PREC")
+
+
+def pool_body_names(body: str = "2000004") -> list[str]:
+    """Names of every BODY<body>_* variable in the kernel pool."""
+    import spiceypy
+    names, start = [], 0
+    while True:
+        try:
+            got = spiceypy.gnpool(f"BODY{body}_*", start, 100)
+        except spiceypy.utils.exceptions.NotFoundError:
+            break
+        if not got:
+            break
+        names += list(got)
+        if len(got) < 100:
+            break
+        start += len(got)
+    return names
+
+
+def check_orientation_pool(pck: Path) -> dict:
+    """The kernel pool's BODY2000004 POLE_RA / POLE_DEC / PM (and nutation terms) must be
+    exactly the values in pck, i.e. pck is the orientation in effect."""
+    import spiceypy
+    want = cr.read_pck_coefficients(pck)
+    # both ways: an orientation key left in the pool by an earlier kernel (e.g. nutation
+    # terms that pck does not define) would change the frame without failing the loop below
+    pool_keys = {n[len("BODY2000004_"):].upper() for n in pool_body_names()}
+    extra = sorted(k for k in pool_keys if is_orientation_key(k) and k not in want)
+    if extra:
+        raise RuntimeError(f"pool has BODY2000004_{extra} which {pck} does not define")
+    got = {}
+    rest = [k for k in want if is_orientation_key(k) and k not in ("POLE_RA", "POLE_DEC", "PM")]
+    for k in ("POLE_RA", "POLE_DEC", "PM", *rest):
+        if k not in want:
+            raise RuntimeError(f"{pck}: no BODY2000004_{k}")
+        got[k] = [float(x) for x in spiceypy.gdpool(f"BODY2000004_{k}", 0, 100)]
+        # SPICE's text-kernel parser is not correctly rounded: -0.2252128522309539 is read as
+        # -0.22521285223095389 (1 ulp from Python's float). rtol 1e-13 (~450 ulp) allows that;
+        # any real substitution (another pole, W0, rate) differs by >= 1e-7 relative.
+        if len(got[k]) != len(want[k]) or not np.allclose(got[k], want[k], rtol=1e-13, atol=0.0):
+            raise RuntimeError(f"pool BODY2000004_{k} = {got[k]} is not {pck}'s {want[k]}")
+    return got
+
+
 def cmd_trace(args) -> int:
     import spiceypy
+    import kernel_probe as kp
     from photometry_etl.etl.geometry_engine import GeometryEngine
     out_root = args.local_root
     if (out_root / args.variant).exists():
         raise FileExistsError(f"{out_root / args.variant} exists; use a new directory")
+    if (out_root / "spice_kernels").exists():
+        raise RuntimeError(f"{out_root}/spice_kernels exists; the engine would prefer its dawn_dynamic.tm")
+    orient_pck = args.orientation_pck or args.pck
+    if orient_pck is None:
+        raise ValueError("give --pck or --orientation-pck: the PCK whose orientation must be in effect")
     t0 = time.time()
-    # data_root has no spice_kernels/, so the engine uses the metakernel given here (the same
-    # dawn_dynamic.tm the v2 grind preferred); output goes to <local_root>/<variant>/survey/
-    eng = GeometryEngine(data_root=out_root, metakernel_path=METAKERNEL,
+    # data_root has no spice_kernels/, so the engine uses the metakernel given here
+    # (default: the same dawn_dynamic.tm the v2 grind preferred); output goes to
+    # <local_root>/<variant>/survey/
+    eng = GeometryEngine(data_root=out_root, metakernel_path=args.metakernel,
                          surface_intercept_method="DSK/UNPRIORITIZED", output_subdir=args.variant)
-    if Path(eng.metakernel_path).resolve() != METAKERNEL.resolve():
-        raise RuntimeError(f"engine loaded {eng.metakernel_path}, expected {METAKERNEL}")
+    if Path(eng.metakernel_path).resolve() != Path(args.metakernel).resolve():
+        raise RuntimeError(f"engine loaded {eng.metakernel_path}, expected {args.metakernel}")
     if spiceypy.ktotal("PCK") != 0:
         raise RuntimeError("a binary PCK is loaded; it would take precedence over the text test PCK")
-    spiceypy.furnsh(str(args.pck))
-    o = cr.read_pck_orientation(args.pck)
-    if [float(x) for x in spiceypy.bodvrd("VESTA", "POLE_RA", 3)[1][:1]] != [o["ra"]]:
-        raise RuntimeError("test PCK did not replace POLE_RA")
-    print(f"engine + {args.pck} loaded in {time.time() - t0:.0f} s", flush=True)
-    done = []
+    if args.pck is not None:
+        spiceypy.furnsh(str(args.pck))
+    if spiceypy.ktotal("DSK") != 1:
+        raise RuntimeError(f"{spiceypy.ktotal('DSK')} DSKs loaded; exactly one expected")
+    # Everything that reads kernel coverage or runs git happens before the trace: the FC2 CK
+    # snap and the provenance read the coverage of every loaded CK/SPK on /scratch, where
+    # Lustre stalls happen (Dec 24: a run hung > 2 h after tracing all images, and lost them).
+    # A watchdog prints the stack and exits if it stalls; that costs minutes, not the traced
+    # hour. The probe did it for three metakernels in < 6 min. Best effort: a thread stuck
+    # in uninterruptible I/O may outlive the exit; the SLURM time limit stays the backstop.
+    import faulthandler
+    faulthandler.dump_traceback_later(PROVENANCE_TIMEOUT_S, exit=True)
+    t1 = time.time()
+    try:
+        snap_log = kp.snap_engine_et_to_fc2_ck(eng) if args.snap_et_to_fc2_ck else None
+        ets_pre = {iid: eng._extract_observation_et(
+            eng._planetaryimage.PDS3Image.open(str(args.raw_dir / f"{iid}.IMG")).label)
+            for iid in args.images}
+        prov = kp.provenance(ets_pre)
+        git_commit = cr._git_commit()
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+    print(f"snap + provenance + git in {time.time() - t1:.0f} s", flush=True)
+    pool = check_orientation_pool(orient_pck)
+    uniform = cr.pck_is_uniform_rotation(orient_pck)
+    o = cr.read_pck_orientation(orient_pck)
+    print(f"engine ({args.metakernel}) + {args.pck} loaded in {time.time() - t0:.0f} s; "
+          f"orientation {orient_pck} (uniform rotation: {uniform})", flush=True)
+    done, ets = [], {}
     for iid in args.images:
         t1 = time.time()
         img = args.raw_dir / f"{iid}.IMG"
         if "survey" not in [p.lower() for p in img.parts]:
             raise ValueError(f"{img}: path must contain a 'survey' component (phase / sample axis)")
         et = eng._extract_observation_et(eng._planetaryimage.PDS3Image.open(str(img)).label)
-        M = cr.iau_body_to_j2000(o["ra"], o["dec"], o["w0"] + o["wdot"] * et / 86400.0)
-        err = float(np.abs(np.asarray(spiceypy.pxform("IAU_VESTA", "J2000", et)) - M).max())
-        if err > 1e-9:
-            raise RuntimeError(f"{iid}: IAU_VESTA is not the test orientation (err {err:.2e})")
+        ets[iid] = et
+        err = None
+        if uniform:   # with pole rates / nutation the pool check above is the test
+            M = cr.iau_body_to_j2000(o["ra"], o["dec"], o["w0"] + o["wdot"] * et / 86400.0)
+            err = float(np.abs(np.asarray(spiceypy.pxform("IAU_VESTA", "J2000", et)) - M).max())
+            if err > 1e-9:
+                raise RuntimeError(f"{iid}: IAU_VESTA is not the test orientation (err {err:.2e})")
         df = eng.compute_geometry(str(img))
-        done.append({"image_id": iid, "rows": len(df), "seconds": time.time() - t1, "frame_err": err})
+        done.append({"image_id": iid, "et": et, "rows": len(df), "seconds": time.time() - t1,
+                     "frame_err": err})
         print(f"traced {iid}: {len(df)} rows in {time.time() - t1:.0f} s", flush=True)
+    if ets != ets_pre:
+        raise RuntimeError("image epochs changed between the provenance pass and the trace")
     (out_root / args.variant / "retrace_manifest.json").write_text(json.dumps(
-        {"variant": args.variant, "pck": str(args.pck), "orientation": o,
-         "metakernel": str(METAKERNEL), "method": "DSK/UNPRIORITIZED", "images": done,
-         "git_commit": cr._git_commit(), "engine_commit": eng.code_commit}, indent=1))
+        {"variant": args.variant, "pck": str(args.pck) if args.pck else None,
+         "orientation_pck": str(orient_pck), "orientation": o, "pole_pool": pool,
+         "metakernel": str(args.metakernel), "method": "DSK/UNPRIORITIZED", "images": done,
+         "et_snapped_to_fc2_ck": snap_log is not None,
+         "et_snap_label_to_ck": {str(k): v for k, v in (snap_log or {}).items()},
+         "provenance": prov, "git_commit": git_commit, "engine_commit": eng.code_commit},
+        indent=1, default=str))
     return 0
 
 
@@ -252,10 +410,20 @@ def parse_args(argv=None):
     v.add_argument("--pck-dir", type=Path, required=True)
     t = sub.add_parser("trace")
     t.add_argument("--variant", required=True)
-    t.add_argument("--pck", type=Path, required=True)
+    t.add_argument("--pck", type=Path, default=None, help="text PCK loaded after the metakernel")
+    t.add_argument("--metakernel", type=Path, default=METAKERNEL,
+                   help="default: dawn_dynamic.tm, as in the v2 grind")
+    t.add_argument("--orientation-pck", type=Path, default=None,
+                   help="the PCK whose Vesta orientation must be in effect (default: --pck)")
+    t.add_argument("--snap-et-to-fc2-ck", action="store_true",
+                   help="evaluate each image at the nearest FC2 CK epoch (CK epoch - label ET in [0, 0.3] s, kernel_probe.SNAP_ALLOWED_S); "
+                        "needed with dawn_v16.tf + the grv221108 FC2 CK, which has one instant per image")
     t.add_argument("--images", nargs="+", required=True)
     t.add_argument("--raw-dir", type=Path, required=True, help="contains <id>.IMG/.LBL; path has 'survey'")
     t.add_argument("--local-root", type=Path, required=True, help="new output root (node-local)")
+    m = sub.add_parser("metakernel")
+    m.add_argument("--variant", required=True, choices=sorted(MK_VARIANTS))
+    m.add_argument("--output", type=Path, required=True)
     c = sub.add_parser("compare")
     c.add_argument("--images", nargs="+", required=True)
     c.add_argument("--v2-dir", type=Path, default=V2_DIR)
@@ -268,7 +436,8 @@ def main(argv=None) -> int:
     from binning_cubes import guard_against_login_node
     guard_against_login_node()
     args = parse_args(argv)
-    return {"verify": cmd_verify, "trace": cmd_trace, "compare": cmd_compare}[args.cmd](args)
+    return {"verify": cmd_verify, "trace": cmd_trace, "compare": cmd_compare,
+            "metakernel": cmd_metakernel}[args.cmd](args)
 
 
 if __name__ == "__main__":

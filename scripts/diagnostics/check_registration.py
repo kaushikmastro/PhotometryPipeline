@@ -671,11 +671,24 @@ class Spice:
     sample_axis: str
 
 
-def make_spice(data_root: Path) -> Spice:
+def make_spice(data_root: Path, metakernel: Path | None = None) -> Spice:
+    """Engine (kernels only; it never writes here). metakernel=None: the engine's own choice,
+    <data_root>/spice_kernels/dawn_dynamic.tm as in the v2 grind. With a metakernel, data_root
+    is replaced by a path without spice_kernels/, so the engine cannot prefer dawn_dynamic.tm."""
     from photometry_etl.etl.geometry_engine import GeometryEngine, sample_axis_for_phase
-    eng = GeometryEngine(data_root=data_root, metakernel_path=data_root / "spice_kernels/dawn_dynamic.tm",
-                         surface_intercept_method="DSK/UNPRIORITIZED",
-                         output_subdir="UNUSED_pole_check_never_written")
+    if metakernel is None:
+        eng = GeometryEngine(data_root=data_root, metakernel_path=data_root / "spice_kernels/dawn_dynamic.tm",
+                             surface_intercept_method="DSK/UNPRIORITIZED",
+                             output_subdir="UNUSED_pole_check_never_written")
+    else:
+        root = Path(metakernel).resolve().parent / "UNUSED_no_dynamic_metakernel"
+        if (root / "spice_kernels").exists():
+            raise RuntimeError(f"{root}/spice_kernels exists; the engine would ignore {metakernel}")
+        eng = GeometryEngine(data_root=root, metakernel_path=metakernel,
+                             surface_intercept_method="DSK/UNPRIORITIZED",
+                             output_subdir="UNUSED_pole_check_never_written")
+        if Path(eng.metakernel_path).resolve() != Path(metakernel).resolve():
+            raise RuntimeError(f"engine loaded {eng.metakernel_path}, expected {metakernel}")
     axis = sample_axis_for_phase("survey")
     sign = 1.0 if axis == "col0_minus_x" else -1.0
     if sign != 1.0:   # Survey: column 0 -> -X (CLAUDE.md conventions table)
@@ -683,28 +696,63 @@ def make_spice(data_root: Path) -> Spice:
     return Spice(engine=eng, sign=sign, sample_axis=axis)
 
 
+def read_pck_coefficients(path: Path, body: str = "2000004") -> dict[str, list[float]]:
+    """Every numeric BODY<body>_<KEY> assignment in the \\begindata blocks of a text kernel,
+    as {KEY: values}. A value list may span several lines (e.g. dawn_vesta_grv221108_v1.tpc);
+    '+=' appends; a later assignment replaces an earlier one, as in the kernel pool."""
+    import re
+    head = re.compile(rf"^BODY{body}_([A-Z0-9_]+)\s*(\+?=)\s*(.*)$", re.IGNORECASE)
+    out: dict[str, list[float]] = {}
+    in_data, key, op, buf = False, None, "=", ""
+    for line in path.read_text(errors="replace").splitlines():
+        s = line.strip()
+        if key is None:
+            if s.startswith("\\begindata"):
+                in_data = True
+                continue
+            if s.startswith("\\begintext"):
+                in_data = False
+                continue
+            if not in_data:
+                continue
+            m = head.match(s)
+            if not m:
+                continue
+            key, op, buf = m.group(1).upper(), m.group(2), m.group(3)
+        else:
+            buf += " " + s
+        if buf.lstrip().startswith("(") and ")" not in buf:
+            continue                                   # value list continues on the next line
+        body_txt = buf.split("(", 1)[1].split(")", 1)[0] if "(" in buf else buf
+        try:
+            nums = [float(x.upper().replace("D", "E")) for x in body_txt.replace(",", " ").split()]
+        except ValueError:                             # a string value: not orientation data
+            nums = None
+        if nums is not None:
+            out[key] = out.get(key, []) + nums if op == "+=" else nums
+        key, buf = None, ""
+    if key is not None:
+        raise ValueError(f"{path}: unterminated value list for BODY{body}_{key}")
+    return out
+
+
 def read_pck_orientation(path: Path, body: str = "2000004") -> dict:
     """POLE_RA, POLE_DEC (first values) and PM (W0, rate deg/day) of a text PCK; only
     \\begindata blocks are read."""
-    txt = path.read_text(errors="replace")
-    vals = {}
-    in_data = False
-    for line in txt.splitlines():
-        s = line.strip()
-        if s.startswith("\\begindata"):
-            in_data = True
-            continue
-        if s.startswith("\\begintext"):
-            in_data = False
-            continue
-        if in_data:
-            for key in ("POLE_RA", "POLE_DEC", "PM"):
-                tag = f"BODY{body}_{key}"
-                rest = s.upper()[len(tag):].lstrip()
-                if s.upper().startswith(tag) and rest.startswith("="):
-                    vals[key] = [float(x) for x in s.split("(")[1].split(")")[0].split()]
-    return {"ra": vals["POLE_RA"][0], "dec": vals["POLE_DEC"][0],
-            "w0": vals.get("PM", [np.nan, np.nan])[0], "wdot": vals.get("PM", [np.nan, np.nan])[1]}
+    c = read_pck_coefficients(path, body)
+    pm = c.get("PM", [])
+    return {"ra": c["POLE_RA"][0], "dec": c["POLE_DEC"][0],
+            "w0": pm[0] if len(pm) > 0 else np.nan, "wdot": pm[1] if len(pm) > 1 else np.nan}
+
+
+def pck_is_uniform_rotation(path: Path, body: str = "2000004") -> bool:
+    """True if the PCK's orientation is exactly iau_body_to_j2000(ra, dec, w0 + wdot d):
+    no pole rates, no quadratic PM term, no nutation/precession terms."""
+    c = read_pck_coefficients(path, body)
+    if any(k.startswith("NUT_PREC") for k in c):
+        return False
+    return all(abs(v) == 0.0 for k in ("POLE_RA", "POLE_DEC") for v in c.get(k, [])[1:]) and \
+        all(abs(v) == 0.0 for v in c.get("PM", [])[2:])
 
 
 def read_pck_pole(path: Path, body: str = "2000004") -> tuple[float, float]:
@@ -933,7 +981,8 @@ def _git_commit() -> str:
                            text=True, check=True).stdout.strip()
         dirty = subprocess.run(["git", "-C", str(REPO_ROOT), "status", "--porcelain", "--",
                                 "scripts/diagnostics/check_registration.py",
-                                "scripts/diagnostics/pole_retrace.py", "scripts/extract", "src"],
+                                "scripts/diagnostics/pole_retrace.py",
+                                "scripts/diagnostics/kernel_probe.py", "scripts/extract", "src"],
                                capture_output=True, text=True).stdout.strip()
         return c + ("+dirty" if dirty else "")
     except Exception:
@@ -960,6 +1009,12 @@ def parse_args(argv=None):
                         "on the labels, kernels and orientation CSV")
     p.add_argument("--catalog", type=Path, default=None,
                    help="read this catalog.csv (implies reuse); for runs whose output dir differs")
+    p.add_argument("--snap-et-to-fc2-ck", action="store_true",
+                   help="evaluate each image at the nearest FC2 CK epoch (as pole_retrace.py trace "
+                        "--snap-et-to-fc2-ck); the geometry must have been traced the same way")
+    p.add_argument("--metakernel", type=Path, default=None,
+                   help="load this metakernel instead of spice_kernels/dawn_dynamic.tm (the geometry "
+                        "under --geometry-dir must have been traced with it; lat/lon guard)")
     p.add_argument("--extra-kernel", type=Path, action="append", default=[],
                    help="text kernel loaded after the metakernel (later loads win), e.g. a test PCK; "
                         "the geometry under --geometry-dir must have been traced with the same one, "
@@ -1056,6 +1111,8 @@ def main(argv=None) -> int:
     pole_rev = read_pck_pole(args.revised_pck)
 
     if args.refit:
+        if args.metakernel is not None:
+            raise ValueError("--refit reads the pole from a PCK file; with --metakernel run the full check")
         # fits only, from a previous run's per-image results (no SPICE, no image reads)
         df = load_results(out / "results.csv")
         # the orientation the geometry was traced with: the last extra kernel, else pck00010
@@ -1065,12 +1122,19 @@ def main(argv=None) -> int:
               f"revised {pole_rev}", flush=True)
     else:
         import spiceypy
-        sp = make_spice(DATA_ROOT)
+        sp = make_spice(DATA_ROOT, args.metakernel)
+        if args.metakernel is not None:
+            print(f"metakernel: {args.metakernel}", flush=True)
         for k in args.extra_kernel:
             if not k.is_file():
                 raise FileNotFoundError(k)
             spiceypy.furnsh(str(k))
             print(f"extra kernel loaded: {k}", flush=True)
+        snap_log = None
+        if args.snap_et_to_fc2_ck:
+            import kernel_probe as kp
+            snap_log = kp.snap_engine_et_to_fc2_ck(sp.engine)
+            print("ET of every image snapped to the nearest FC2 CK epoch", flush=True)
         pole_ours = (float(spiceypy.bodvrd("VESTA", "POLE_RA", 3)[1][0]),
                      float(spiceypy.bodvrd("VESTA", "POLE_DEC", 3)[1][0]))
         print(f"pole (loaded PCK) {pole_ours}, revised {pole_rev} ({args.revised_pck})", flush=True)
@@ -1111,7 +1175,7 @@ def main(argv=None) -> int:
     days = float((pd.to_datetime(df.utc).median() - pd.Timestamp("2000-01-01T12:00:00"))
                  / pd.Timedelta(days=1))
     # pck00010 -> revised PCK, for scale; meaningless when the geometry used a test PCK
-    exp_omega = None if args.extra_kernel else expected_rotation(
+    exp_omega = None if (args.extra_kernel or args.metakernel) else expected_rotation(
         read_pck_orientation(DATA_ROOT / "spice_kernels/pck00010.tpc"),
         read_pck_orientation(args.revised_pck), days)
     fits = summarise_fits(df, pole_ours, pole_rev, exp_omega)
@@ -1120,6 +1184,10 @@ def main(argv=None) -> int:
     summary = {
         "git_commit": _git_commit(), "refit_only": bool(args.refit),
         "extra_kernels": [str(k) for k in args.extra_kernel],
+        "metakernel": str(args.metakernel) if args.metakernel else None,
+        "et_snapped_to_fc2_ck": bool(args.snap_et_to_fc2_ck),
+        "et_snap_max_abs_s": (max(abs(v - k) for k, v in snap_log.items()) if snap_log else None)
+        if not args.refit else None,
         "pole_ours": list(pole_ours),
         "geometry_dir": str(args.geometry_dir),
         "orientation_csv": str(args.orientation_csv), "config": str(args.config),
