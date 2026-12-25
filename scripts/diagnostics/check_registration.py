@@ -672,23 +672,25 @@ class Spice:
 
 
 def make_spice(data_root: Path, metakernel: Path | None = None) -> Spice:
-    """Engine (kernels only; it never writes here). metakernel=None: the engine's own choice,
-    <data_root>/spice_kernels/dawn_dynamic.tm as in the v2 grind. With a metakernel, data_root
-    is replaced by a path without spice_kernels/, so the engine cannot prefer dawn_dynamic.tm."""
-    from photometry_etl.etl.geometry_engine import GeometryEngine, sample_axis_for_phase
+    """Engine (kernels only; it never writes here). metakernel=None: the engine's production
+    set DEFAULT_METAKERNEL (grv221108; since Dec 2026 the engine loads exactly the metakernel
+    it is given). The image epochs come from the engine (SCLK start + 0.193 s + exposure/2,
+    snapped to the FC2 CK), as in the trace. The v2 products were traced with
+    dawn_dynamic.tm, which the engine now refuses (TK camera frame): measure them with an
+    engine from before fix/geometry-grv221108."""
+    from photometry_etl.etl.geometry_engine import DEFAULT_METAKERNEL, GeometryEngine, sample_axis_for_phase
     if metakernel is None:
-        eng = GeometryEngine(data_root=data_root, metakernel_path=data_root / "spice_kernels/dawn_dynamic.tm",
-                             surface_intercept_method="DSK/UNPRIORITIZED",
-                             output_subdir="UNUSED_pole_check_never_written")
-    else:
-        root = Path(metakernel).resolve().parent / "UNUSED_no_dynamic_metakernel"
-        if (root / "spice_kernels").exists():
-            raise RuntimeError(f"{root}/spice_kernels exists; the engine would ignore {metakernel}")
-        eng = GeometryEngine(data_root=root, metakernel_path=metakernel,
-                             surface_intercept_method="DSK/UNPRIORITIZED",
-                             output_subdir="UNUSED_pole_check_never_written")
-        if Path(eng.metakernel_path).resolve() != Path(metakernel).resolve():
-            raise RuntimeError(f"engine loaded {eng.metakernel_path}, expected {metakernel}")
+        metakernel = DEFAULT_METAKERNEL
+    # data_root without spice_kernels/: kept from the time the engine preferred
+    # <data_root>/spice_kernels/dawn_dynamic.tm (harmless now, still checked)
+    root = Path(metakernel).resolve().parent / "UNUSED_no_dynamic_metakernel"
+    if (root / "spice_kernels").exists():
+        raise RuntimeError(f"{root}/spice_kernels exists; the engine would ignore {metakernel}")
+    eng = GeometryEngine(data_root=root, metakernel_path=metakernel,
+                         surface_intercept_method="DSK/UNPRIORITIZED",
+                         output_subdir="UNUSED_pole_check_never_written")
+    if Path(eng.metakernel_path).resolve() != Path(metakernel).resolve():
+        raise RuntimeError(f"engine loaded {eng.metakernel_path}, expected {metakernel}")
     axis = sample_axis_for_phase("survey")
     sign = 1.0 if axis == "col0_minus_x" else -1.0
     if sign != 1.0:   # Survey: column 0 -> -X (CLAUDE.md conventions table)
