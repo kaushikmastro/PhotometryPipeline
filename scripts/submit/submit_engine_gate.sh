@@ -34,6 +34,13 @@ echo "phase $PH, $NIMG images: $IMGS"
 L=${TMPDIR:-/tmp}/engine_gate_$SLURM_JOB_ID; RAW=$L/data/calibrated_raw_images/$PH
 mkdir -p $RAW $L/lists
 stage () { for k in 1 2 3; do timeout 240 cp "$1" "$2" && return 0; echo "retry $k $1"; done; echo "FAILED $1"; exit 1; }
+# copy a directory tree to scratch file by file (a single cp -r hung on Lustre, job 27117453)
+tocopy () { local s=$1 d=$2 f k ok; mkdir -p "$d" || return 1
+  for f in $(cd "$s" && find . -type f | sort); do ok=0
+    for k in 1 2 3 4; do mkdir -p "$d/$(dirname $f)" && timeout 300 cp "$s/$f" "$d/$f" \
+      && [ $(stat -c %s "$s/$f") = $(stat -c %s "$d/$f") ] && ok=1 && break; echo "copy retry $k $f"; sleep 20; done
+    [ $ok = 1 ] || { echo "COPY FAILED $f"; return 1; }
+  done; }
 for id in $IMGS; do for e in IMG LBL; do stage $D/calibrated_raw_images/$PH/$id.$e $RAW/; done; done
 source ~/miniforge3/etc/profile.d/conda.sh; conda activate photomc_env
 # pilot batches of <= 10 (run_geometry refuses more without a gate)
@@ -49,7 +56,7 @@ T1=$(date +%s); echo "trace wall time $((T1 - T0)) s for $NIMG images, 4 workers
 G=$L/data/geometry/gate/$PH
 cp $L/data/geometry/gate/orientation_manifest.csv $O/ 2>/dev/null
 # keep the geometry first (new directory only): a later stall must not lose it
-mkdir $R/$N.partial && timeout 1800 cp -r $L/data/geometry/gate/. $R/$N.partial/ && mv $R/$N.partial $R/$N \
+tocopy $L/data/geometry/gate $R/$N.partial && mv $R/$N.partial $R/$N \
   && echo "copied to $R/$N" || echo "COPY TO SCRATCH FAILED: $R/$N.partial incomplete"
 echo "$((T1 - T0)) $NIMG 4" > $O/trace_wall_s_nimg_workers.txt
 RC=${RC_T:-0}
@@ -58,7 +65,7 @@ if [ "$PH" = survey ]; then
       --raw-dir $RAW --geometry-dir $G --metakernel $MK --images $IMGS --output-dir $O/check \
       || { echo "CHECK FAILED"; RC=1; }
   python -u scripts/diagnostics/crater_check.py --geometry-dir $G --raw-dir $RAW --phase survey \
-      --output $O/survey_gate.json; echo "crater gate exit $? (0 PASS, 3 FAIL)"
+      --output $O/survey_gate.json; CG=$?; echo "crater gate exit $CG (0 PASS, 3 FAIL)"; [ $CG = 0 ] || RC=3
   for ref in $REFS; do
     nm=$(basename $(dirname $ref))_$(basename $ref)
     have=""; for id in $IMGS; do [ -f $ref/${id}_geometry.parquet ] && have="$have $id"; done
@@ -67,7 +74,7 @@ if [ "$PH" = survey ]; then
   done
 else
   python -u scripts/diagnostics/crater_check.py --geometry-dir $G --raw-dir $RAW --images $IMGS \
-      --output $O/crater_${PH}.json; echo "crater check exit $? (0 PASS, 3 FAIL)"
+      --output $O/crater_${PH}.json; CG=$?; echo "crater check exit $CG (0 PASS, 3 FAIL)"; [ $CG = 0 ] || RC=3
 fi
-cp -r $O $R/${N}_outputs && echo "outputs copied to $R/${N}_outputs"
+tocopy $O $R/${N}_outputs && echo "outputs copied to $R/${N}_outputs"
 exit $RC
