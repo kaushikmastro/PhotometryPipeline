@@ -66,8 +66,11 @@ GRIND = dict(phases={"survey"}, n_images=1000, surface_method="DSK/UNPRIORITIZED
              code_commit="abc1234", kernel_fingerprint="f" * 64)
 
 
-def _gate(tmp_path, verdict_shifts=(0.5,) * 5, **prov):
-    g = {**rg.gate_verdict(list(verdict_shifts), [True] * len(verdict_shifts)),
+def _gate(tmp_path, verdict_shifts=(0.5,) * 5, images=None, licenses=True, status="PASS", **prov):
+    v = rg.gate_verdict(list(verdict_shifts), [True] * len(verdict_shifts))
+    ids = rg.GATE_IMAGES["survey"] if images is None else images
+    g = {**v, "licenses_grind": licenses and v["verdict"] == "PASS",
+         "images": [{"image_id": i, "orientation_status": status} for i in ids],
          "provenance": {**PROV, **prov}}
     p = tmp_path / "gate.json"
     p.write_text(json.dumps(g))
@@ -76,6 +79,19 @@ def _gate(tmp_path, verdict_shifts=(0.5,) * 5, **prov):
 
 def test_passing_matching_gate_licenses_grind(tmp_path):
     assert rg.require_registration_gate(_gate(tmp_path), **GRIND)["status"] == "pass"
+
+
+@pytest.mark.parametrize("kw, match", [
+    ({"images": ("FC21B0000001_A", "FC21B0000002_B", "FC21B0000003_C", "FC21B0000004_D",
+                 "FC21B0000005_E")}, "fixed GATE_IMAGES"),
+    ({"licenses": False}, "licenses_grind"),
+    ({"status": "FLAGGED"}, "orientation PASS"),
+])
+def test_gate_on_other_images_or_unlicensed_is_refused(tmp_path, kw, match):
+    """A crater check on hand-picked images (--images), a gate whose provenance check failed
+    (licenses_grind false) or gate images without orientation PASS cannot license a grind."""
+    with pytest.raises(rg.RegistrationGateError, match=match):
+        rg.require_registration_gate(_gate(tmp_path, **kw), **GRIND)
 
 
 @pytest.mark.parametrize("change, match", [

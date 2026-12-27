@@ -106,14 +106,17 @@ def _write_ck(path: Path, epochs_et) -> None:
     spiceypy.ckcls(handle)
 
 
-def _write_dsk(path: Path, frame: str = "TEST_VESTA_FIXED", center: int = 2000004) -> None:
-    """Octahedron of radius R_KM, type-2 DSK (only for the shape/pole pairing tests)."""
+def _write_dsk(path: Path, frame: str = "TEST_VESTA_FIXED", center: int = 2000004,
+               second_frame: str | None = None) -> None:
+    """Octahedron of radius R_KM, type-2 DSK (only for the shape/pole pairing tests);
+    second_frame adds a second, identical segment in that frame."""
     v = R_KM * np.array([[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]], float)
     p = np.array([[1, 3, 5], [3, 2, 5], [2, 4, 5], [4, 1, 5], [3, 1, 6], [2, 3, 6], [4, 2, 6], [1, 4, 6]])
     spaixd, spaixi = spiceypy.dskmi2(v, p, 5.0, 4, 10000, 1000, 1000, False, 200000)
     handle = spiceypy.dskopn(str(path), "synthetic", 0)
-    spiceypy.dskw02(handle, center, 1, 2, frame, 1, np.zeros(10), -np.pi, np.pi, -np.pi / 2, np.pi / 2,
-                    0.5 * R_KM, R_KM, ET_SPAN[0], ET_SPAN[1], v, p, spaixd, spaixi)
+    for fr in [frame] + ([second_frame] if second_frame else []):
+        spiceypy.dskw02(handle, center, 1, 2, fr, 1, np.zeros(10), -np.pi, np.pi, -np.pi / 2, np.pi / 2,
+                        0.5 * R_KM, R_KM, ET_SPAN[0], ET_SPAN[1], v, p, spaixd, spaixi)
     spiceypy.dskcls(handle, True)
 
 
@@ -418,6 +421,27 @@ def test_observation_epoch_is_the_fc2_ck_epoch_near_the_isis_time(engine) -> Non
     assert engine._extract_observation_et(_label()) - start == pytest.approx(CK_OFFSET_S, abs=1e-6)
 
 
+@pytest.mark.parametrize(("exposure_ms", "allowed"), [
+    (50.0, True),     # label start + 0.218 s; CK interval [0.2000, 0.2001] s: snap -0.0179 s
+    (60.0, False),    # label start + 0.223 s: snap -0.0229 s, outside 0.02 s
+    (70.0, False),    # label start + 0.228 s: snap -0.0279 s (a 0.04 s window would accept it)
+])
+def test_fc2_ck_snap_window_is_0_02_s(engine, exposure_ms: float, allowed: bool) -> None:
+    """The snap to the FC2 CK is limited to 0.02 s (census residuals: -20 ... +22 ms)."""
+    label = _label(f"{exposure_ms:.3f} <millisecond>")
+    if allowed:
+        ep = engine.observation_epoch(label, "img")
+        assert abs(ep["ck_snap_s"]) <= ge.FC2_CK_MAX_SNAP_S
+        assert ep["ck_snap_s"] == pytest.approx(0.2 + CK_LENGTH_S - (0.193 + exposure_ms / 2000), abs=1e-6)
+    else:
+        with pytest.raises(ge.FC2PointingUnavailable, match="allowed \\+-0.02 s"):
+            engine.observation_epoch(label, "img")
+
+
+def test_fc2_ck_max_snap_is_0_02_s() -> None:
+    assert ge.FC2_CK_MAX_SNAP_S == 0.02 and ge.FC2_CCD_CLEAR_DELAY_S == 0.193
+
+
 @pytest.mark.parametrize(("exposure", "sclk", "why"), [
     ("100.000 <millisecond>", SCLK_START, "label time 0.243 s: CK epoch -0.043 s away (> 0.02 s)"),
     ("10.000 <millisecond>", "1/0360001000:000", "no CK epoch within 1000 s"),
@@ -538,7 +562,9 @@ def test_parquet_records_kernel_fingerprint_and_grind_gate(engine, tmp_path: Pat
     assert meta["code_commit"] == "test"
 
     prov = rg.common_provenance([meta] * 5)
-    gate = {**rg.gate_verdict([0.5] * 5, [True] * 5), "provenance": {**prov, "surface_method": "DSK/UNPRIORITIZED"}}
+    gate = {**rg.gate_verdict([0.5] * 5, [True] * 5), "licenses_grind": True,
+            "images": [{"image_id": i, "orientation_status": "PASS"} for i in rg.GATE_IMAGES["survey"]],
+            "provenance": {**prov, "surface_method": "DSK/UNPRIORITIZED"}}
     gp = tmp_path / "gate.json"
     gp.write_text(json.dumps(gate))
     images = [str(image)] * (rg.PILOT_MAX_IMAGES + 1)
@@ -581,6 +607,8 @@ PAIR_CASES = {
     "extra_coefficient_before": (["nut.tpc", "shape.bds", "pole.tpc"], "is not the pole file's"),
     "two_dsks": (["shape.bds", "shape2.bds", "pole.tpc"], "exactly one"),
     "dsk_in_other_frame": (["shape_j2000.bds", "pole.tpc"], "frame"),
+    "dsk_other_centre": (["shape_c1.bds", "pole.tpc"], "around 2000001"),
+    "dsk_second_segment_other_frame": (["shape_2seg.bds", "pole.tpc"], "segment 2 is in frame 'J2000'"),
 }
 
 
@@ -595,6 +623,8 @@ def test_shape_pole_pair_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
         _write_dsk(kdir / "shape.bds")
         _write_dsk(kdir / "shape2.bds")
         _write_dsk(kdir / "shape_j2000.bds", frame="J2000")
+        _write_dsk(kdir / "shape_c1.bds", center=2000001)
+        _write_dsk(kdir / "shape_2seg.bds", second_frame="J2000")
     finally:
         spiceypy.kclear()
     (kdir / "pole.tpc").write_text(_pole())
@@ -607,7 +637,7 @@ def test_shape_pole_pair_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
     mk = _metakernel(kdir, list(BASE_KERNELS) + extra, name=f"{case}.tm")
     if case != "unknown_dsk":
         reg = {ge.sha256_file(kdir / d): {"dsk": d, "pck": "pole.tpc", "pck_sha256": ge.sha256_file(kdir / "pole.tpc")}
-               for d in ("shape.bds", "shape2.bds", "shape_j2000.bds")}
+               for d in ("shape.bds", "shape2.bds", "shape_j2000.bds", "shape_c1.bds", "shape_2seg.bds")}
         monkeypatch.setattr(ge, "KNOWN_SHAPE_POLE_PAIRS", reg)
     monkeypatch.chdir(kdir)
     spiceypy.kclear()
@@ -626,6 +656,90 @@ def test_shape_pole_pair_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
     finally:
         gc.collect()
         spiceypy.kclear()
+
+
+def _pair_pool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra=()) -> Path:
+    """Kernel pool with the base kernels + shape.bds + pole.tpc (registered) + extra; returns kdir."""
+    kdir = tmp_path / "kernels"
+    _write_kernels(kdir)
+    spiceypy.furnsh(str(kdir / "frames.tf"))
+    try:
+        _write_dsk(kdir / "shape.bds")
+    finally:
+        spiceypy.kclear()
+    (kdir / "pole.tpc").write_text(_pole())
+    reg = {ge.sha256_file(kdir / "shape.bds"): {"dsk": "shape.bds", "pck": "pole.tpc",
+                                                "pck_sha256": ge.sha256_file(kdir / "pole.tpc")}}
+    monkeypatch.setattr(ge, "KNOWN_SHAPE_POLE_PAIRS", reg)
+    monkeypatch.chdir(kdir)
+    spiceypy.kclear()
+    spiceypy.furnsh(str(_metakernel(kdir, list(BASE_KERNELS) + ["shape.bds", "pole.tpc", *extra], "pair.tm")))
+    return kdir
+
+
+def test_pair_guard_compares_pool_values(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A Vesta orientation value changed in the pool without any later text kernel (e.g. by
+    pdpool) is caught by the value comparison, not by the 'assigns' check."""
+    try:
+        _pair_pool(tmp_path, monkeypatch)
+        assert ge.check_shape_pole_pair("TEST_VESTA_FIXED")["pck"] == "pole.tpc"
+        ra = ge._pool_values("BODY2000004_POLE_RA")
+        spiceypy.pdpool("BODY2000004_POLE_RA", [ra[0] + 1e-9] + ra[1:])
+        with pytest.raises(ge.KernelSetError, match="is not the pole file's"):
+            ge.check_shape_pole_pair("TEST_VESTA_FIXED")
+    finally:
+        spiceypy.kclear()
+
+
+def test_pair_guard_refuses_a_binary_pck(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A binary PCK would override the text pole/PM: refused (kdata type 'PCK')."""
+    try:
+        _pair_pool(tmp_path, monkeypatch)
+        real = ge.loaded_kernels
+        monkeypatch.setattr(ge, "loaded_kernels", lambda: real() + [{"file": "/x/vesta.bpc", "type": "PCK"}])
+        with pytest.raises(ge.KernelSetError, match="binary PCK"):
+            ge.check_shape_pole_pair("TEST_VESTA_FIXED")
+    finally:
+        spiceypy.kclear()
+
+
+def test_second_camera_ck_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two CKs for DAWN_FC2 would let the snap pick pointing from either: refused."""
+    kdir = tmp_path / "kernels"
+    _write_kernels(kdir)
+    _write_ck(kdir / "fc2b.bc", [_sclk_et(SCLK_START) + 5.0])
+    mk = _metakernel(kdir, list(BASE_KERNELS) + ["fc2b.bc"], "two_ck.tm")
+    monkeypatch.chdir(kdir)
+    spiceypy.kclear()
+    try:
+        with pytest.raises(ge.KernelSetError, match="exactly one is allowed"):
+            ge.GeometryEngine(data_root=tmp_path / "data", metakernel_path=mk, output_subdir="geometry",
+                              body_fixed_frame="TEST_VESTA_FIXED", f_solar=F_SOLAR)
+    finally:
+        gc.collect()
+        spiceypy.kclear()
+
+
+def test_code_commit_hashes_uncommitted_changes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Dirty trees get '+dirty-<hash of the changes>': two different dirty trees at one
+    commit never share a code_commit (a pilot cannot license a grind of other code)."""
+    import subprocess
+
+    state = {"status": "", "diff": ""}
+
+    def fake_run(cmd, **kw):
+        out = {"rev-parse": "abc1234\n", "status": state["status"], "diff": state["diff"]}
+        return subprocess.CompletedProcess(cmd, 0, stdout=next(v for k, v in out.items() if k in cmd), stderr="")
+
+    monkeypatch.delenv("GEOMETRY_CODE_COMMIT", raising=False)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert ge._code_commit() == "abc1234"
+    state.update(status=" M src/photometry_etl/etl/geometry_engine.py", diff="-a\n+b\n")
+    one = ge._code_commit()
+    state.update(diff="-a\n+c\n")
+    two = ge._code_commit()
+    assert one.startswith("abc1234+dirty-") and two.startswith("abc1234+dirty-") and one != two
+    assert set(ge.CODE_COMMIT_PATHS) == {"src", "scripts/geometry", "kernels"}
 
 
 def test_known_pairs_registry_is_the_grv221108_set() -> None:

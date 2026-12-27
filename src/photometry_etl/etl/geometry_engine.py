@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 from collections.abc import Iterable
@@ -370,12 +371,15 @@ DEFAULT_METAKERNEL = REPO_ROOT / "kernels" / "dawn_vesta_grv221108_v1.tm"
 
 # Observation time (USGS ISIS DawnFcCamera.cpp): exposure start = SCLK start count + 193 ms
 # ("a delay of 193 ms while the CCD is discharged or cleared"), image time = start +
-# exposure / 2. Checked against the grv221108 FC2 CK epochs (one per image; Dec 25 2026,
-# 1,125 labels): CK epoch - this time = 0 ... +11 ms Survey, -17 ... +11 ms HAMO,
-# -13 ... +20 ms LAMO. The engine evaluates the image at the CK epoch, and only if it is
-# within FC2_CK_MAX_SNAP_S of this time.
+# exposure / 2. Checked against the grv221108 FC2 CK epochs (one per image; census job
+# 27110542, 17,114 labels): CK epoch - this time = -0.2 ... +11.4 ms Survey, -19.3 ... +13.6 ms
+# HAMO, -16.1 ... +22 ms LAMO. The 0.02 s limit lies inside that distribution: 9 LAMO images
+# (DOY 12087, +20.1 ... +22 ms) are refused by it (bug log #13). The engine evaluates the image at
+# the CK epoch, and only if it is within FC2_CK_MAX_SNAP_S of this time.
 FC2_CCD_CLEAR_DELAY_S = 0.193
 FC2_CK_MAX_SNAP_S = 0.02
+# what code_commit covers (uncommitted changes there make it "+dirty-<hash>")
+CODE_COMMIT_PATHS = ("src", "scripts/geometry", "kernels")
 VESTA_ID = 2000004
 _CK_COVER_CELL = 2_000_000       # SPICE window size (doubles); the default overflows on the FC2 CK
 
@@ -483,6 +487,10 @@ def check_shape_pole_pair(body_fixed_frame: str, pairs: dict | None = None) -> d
     adds or overrides a coefficient). Returns the pair with both sha256."""
     pairs = KNOWN_SHAPE_POLE_PAIRS if pairs is None else pairs
     kernels = loaded_kernels()
+    bpck = [k["file"] for k in kernels if k["type"] == "PCK"]
+    if bpck:                       # a binary PCK would override the text pole/PM silently
+        raise KernelSetError(f"binary PCK(s) loaded ({[Path(f).name for f in bpck]}): the Vesta "
+                             "orientation must come from the registered text pole/PM file only")
     dsks = [k["file"] for k in kernels if k["type"] == "DSK"]
     if len(dsks) != 1:
         raise KernelSetError(f"{len(dsks)} DSKs loaded ({dsks}); exactly one is allowed")
@@ -514,14 +522,23 @@ def check_shape_pole_pair(body_fixed_frame: str, pairs: dict | None = None) -> d
                 not math.isclose(a, b, rel_tol=1e-15, abs_tol=0.0) for a, b in zip(pool, want)):
             raise KernelSetError(f"kernel pool {k} = {pool} is not the pole file's {want} "
                                  f"({Path(pck).name}): another kernel sets it")
-    # the DSK's own frame and centre
+    # the DSK's own frame and centre, every segment
     _typ, _src, handle = spiceypy.kinfo(dsk)[:3]
-    dladsc = spiceypy.dlabfs(handle)
-    descr = spiceypy.dskgd(handle, dladsc)
-    frame = _as_str(spiceypy.frmnam(int(descr.frmcde)))
-    if frame != body_fixed_frame or int(descr.center) != VESTA_ID:
-        raise KernelSetError(f"DSK {Path(dsk).name} is in frame {frame!r} around {int(descr.center)}; "
-                             f"the engine traces in {body_fixed_frame!r} around {VESTA_ID}")
+    dladsc, found, frame, n_seg = spiceypy.dlabfs(handle), True, None, 0
+    while found:
+        descr = spiceypy.dskgd(handle, dladsc)
+        frame = _as_str(spiceypy.frmnam(int(descr.frmcde)))
+        n_seg += 1
+        if frame != body_fixed_frame or int(descr.center) != VESTA_ID:
+            raise KernelSetError(f"DSK {Path(dsk).name} segment {n_seg} is in frame {frame!r} around "
+                                 f"{int(descr.center)}; the engine traces in {body_fixed_frame!r} "
+                                 f"around {VESTA_ID}")
+        try:
+            dladsc = spiceypy.dlafns(handle, dladsc)
+        except spiceypy.utils.exceptions.NotFoundError:
+            found = False
+        else:
+            found = dladsc is not None
     return {"dsk": Path(dsk).name, "dsk_sha256": dsk_sha, "pck": Path(pck).name,
             "pck_sha256": pair["pck_sha256"], "dsk_frame": frame}
 
@@ -540,9 +557,13 @@ def ck_frame_intervals(frame: str) -> tuple[int, np.ndarray]:
                              f"({DEFAULT_METAKERNEL.name}), whose dawn_v16.tf makes DAWN_FC2 a CK frame")
     ck_id = int(clssid)
     rows = []
-    for k in loaded_kernels():
-        if k["type"] != "CK" or ck_id not in [int(x) for x in spiceypy.ckobj(k["file"])]:
-            continue
+    files = [k["file"] for k in loaded_kernels()
+             if k["type"] == "CK" and ck_id in [int(x) for x in spiceypy.ckobj(k["file"])]]
+    if len(files) > 1:             # a second camera CK would be silent fallback pointing
+        raise KernelSetError(f"{len(files)} loaded CKs hold camera frame {frame!r} (CK id {ck_id}): "
+                             f"{[Path(f).name for f in files]}; exactly one is allowed")
+    for f in files:
+        k = {"file": f}
         cell = spiceypy.cell_double(_CK_COVER_CELL)
         spiceypy.ckcov(k["file"], ck_id, False, "INTERVAL", 0.0, "TDB", cover=cell)
         rows += [spiceypy.wnfetd(cell, i) for i in range(spiceypy.wncard(cell))]
@@ -601,15 +622,25 @@ def _code_commit() -> str:
         ).stdout.strip()
     except Exception:
         return "unknown"
+    paths = [str(REPO_ROOT / p) for p in CODE_COMMIT_PATHS]
     try:
-        # uncommitted engine/package code: the commit alone would not say what ran
+        # uncommitted engine / grind code or kernel files: the commit alone would not say
+        # what ran, so the suffix carries a hash of the uncommitted changes (two different
+        # dirty trees never share a code_commit, so neither can license the other's grind)
         dirty = subprocess.run(
-            ["git", "-C", here, "status", "--porcelain", "--", str(REPO_ROOT / "src")],
+            ["git", "-C", here, "status", "--porcelain", "--", *paths],
             capture_output=True, text=True, timeout=10, check=True,
         ).stdout.strip()
+        if not dirty:
+            return commit
+        diff = subprocess.run(
+            ["git", "-C", here, "diff", "HEAD", "--", *paths],
+            capture_output=True, text=True, timeout=30, check=True,
+        ).stdout
     except Exception:
         return commit + "+status-unknown"
-    return commit + "+dirty" if dirty else commit
+    h = hashlib.sha256((dirty + "\n" + diff).encode()).hexdigest()[:12]
+    return f"{commit}+dirty-{h}"
 
 
 def compute_pixel_solid_angles(rays: np.ndarray) -> np.ndarray:

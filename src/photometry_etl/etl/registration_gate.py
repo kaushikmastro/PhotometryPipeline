@@ -131,7 +131,18 @@ def require_registration_gate(gate_path: str | Path | None, *, phases: set[str |
         problems.append(f"verdict {gate.get('verdict')!r} ({'; '.join(gate.get('reasons', []))})")
     if gate.get("rule") != gate_rule():
         problems.append(f"gate rule {gate.get('rule')} is not the current rule {gate_rule()}")
+    if gate.get("licenses_grind") is not True:
+        problems.append("gate JSON does not say licenses_grind: true (crater_check.py output only)")
     prov = gate.get("provenance", {})
+    rows = gate.get("images") or []
+    ids = {r.get("image_id") for r in rows}
+    fixed = set(GATE_IMAGES.get(prov.get("phase"), ()))
+    if fixed and ids != fixed:
+        problems.append(f"gate images {sorted(map(str, ids))} are not the phase's fixed "
+                        f"GATE_IMAGES {sorted(fixed)}")
+    not_pass = sorted(str(r.get("image_id")) for r in rows if r.get("orientation_status") != "PASS")
+    if not rows or not_pass:
+        problems.append(f"gate images without orientation PASS: {not_pass or 'no image list'}")
     if prov.get("sample_axis_source") != "phase_table":
         problems.append("pilot traced with a sample-axis override, not the phase table")
     if len(phases) != 1 or prov.get("phase") not in phases:
