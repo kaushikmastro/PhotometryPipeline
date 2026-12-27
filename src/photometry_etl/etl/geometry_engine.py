@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import logging
+import math
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -181,15 +183,21 @@ def calibrate_iof_data(raw_image: np.ndarray, image_id: str, distance_au: float,
 # Column direction of the FC2 image array relative to camera +X, per mission phase.
 #   "col0_minus_x": column 0 looks toward -X (dawn_fc_v02.ti "Apparent FOV Layout").
 #   "col0_plus_x" : column 0 looks toward +X (what the pre-a94b0cb corner interpolation did).
-# Set from per-image DSK pilots against the raw I/F (Oct 2026): Survey FC21B0006203 matches
-# col0_minus_x; HAMO FC21B0009251 and LAMO FC21B3021977 match col0_plus_x. The physical
-# reason the phases differ is NOT known yet. Phases not listed here raise: add them only
-# after a pilot has established their orientation. Every image is still checked after
-# geometry (orientation_check), whatever this table says.
+# History: the Oct 2026 DSK pilots on the old kernel set (dawn_dynamic.tm: pck00010 +
+# DSK 110825, ET bug) gave col0_minus_x for Survey but col0_plus_x for HAMO FC21B0009251 and
+# LAMO FC21B3021977. With the grv221108 kernel set (Dec 2026, direction test jobs
+# 27105910-13 / 27110541, both axes traced) every phase is col0_minus_x: HAMO orientation
+# check PASS 5/5 (col0_plus_x FAILED 5/5), crater check 3/5 accepted at 0.8-5.6 px (0/5 for
+# col0_plus_x); LAMO orientation check PASS 5/5 with corr lead 0.49-1.43 (col0_plus_x
+# FAILED 5/5), crater check uninformative in both directions (peaks <= 0.08). Old and new
+# FC2 attitude agree to <= 0.012 deg at those epochs, so the old HAMO/LAMO result was not
+# an attitude flip; most likely the ~12 km misregistration (hundreds of px at HAMO/LAMO
+# scale) made the old pilots compare unrelated terrain. Phases not listed here raise.
+# Every image is still checked after geometry (orientation_check), whatever this says.
 SAMPLE_AXIS_BY_PHASE: dict[str, str] = {
     "survey": "col0_minus_x",
-    "hamo": "col0_plus_x",
-    "lamo": "col0_plus_x",
+    "hamo": "col0_minus_x",
+    "lamo": "col0_minus_x",
 }
 SAMPLE_AXES = ("col0_minus_x", "col0_plus_x")
 
@@ -333,6 +341,257 @@ def orientation_check(iof: np.ndarray, incidence_deg: np.ndarray, emission_deg: 
     return out
 
 
+def kernel_fingerprint() -> dict:
+    """Identity of the SPICE kernel pool as loaded now: sha256 over (resolved path, size)
+    of every loaded kernel in load order, metakernels included. Two runs with the same
+    fingerprint loaded the same files in the same order (kernels are never edited in place;
+    a changed file changes size or path). Used to tie a grind to the registration-gate
+    pilot it was checked with (photometry_etl.etl.registration_gate)."""
+    import hashlib
+    import os
+
+    lines = []
+    for i in range(spiceypy.ktotal("ALL")):
+        f = spiceypy.kdata(i, "ALL")[0]
+        try:
+            size = os.path.getsize(f)
+        except OSError:
+            size = -1
+        lines.append(f"{Path(f).resolve()}\t{size}\n")
+    return {"sha256": hashlib.sha256("".join(lines).encode()).hexdigest(), "n_kernels": len(lines)}
+
+
+# ---------------------------------------------------------------------------------------
+# Kernel set, shape/pole pairing and pointing epoch (Dec 2026, branch fix/geometry-grv221108)
+# ---------------------------------------------------------------------------------------
+# The engine loads exactly the metakernel it is given (no folder scan). The production set
+# is the versioned grv221108 metakernel below (CLAUDE.md "Kernel test d/e", variant e).
+REPO_ROOT = Path(__file__).resolve().parents[3]
+DEFAULT_METAKERNEL = REPO_ROOT / "kernels" / "dawn_vesta_grv221108_v1.tm"
+
+# Observation time (USGS ISIS DawnFcCamera.cpp): exposure start = SCLK start count + 193 ms
+# ("a delay of 193 ms while the CCD is discharged or cleared"), image time = start +
+# exposure / 2. Checked against the grv221108 FC2 CK epochs (one per image; census job
+# 27110542, 17,114 labels): CK epoch - this time = -0.2 ... +11.4 ms Survey, -19.3 ... +13.6 ms
+# HAMO, -16.1 ... +22 ms LAMO. The 0.02 s limit lies inside that distribution: 9 LAMO images
+# (DOY 12087, +20.1 ... +22 ms) are refused by it (bug log #13). The engine evaluates the image at
+# the CK epoch, and only if it is within FC2_CK_MAX_SNAP_S of this time.
+FC2_CCD_CLEAR_DELAY_S = 0.193
+FC2_CK_MAX_SNAP_S = 0.02
+# what code_commit covers (uncommitted changes there make it "+dirty-<hash>")
+CODE_COMMIT_PATHS = ("src", "scripts/geometry", "kernels")
+VESTA_ID = 2000004
+_CK_COVER_CELL = 2_000_000       # SPICE window size (doubles); the default overflows on the FC2 CK
+
+# DSK sha256 -> the pole/PM file (by sha256) the shape was built in. Only these pairs may be
+# loaded together in DSK mode. The old 110825 DSK with pck00010 is deliberately absent: that
+# combination is misregistered by ~12 km (bug #1).
+KNOWN_SHAPE_POLE_PAIRS: dict[str, dict[str, str]] = {
+    "4633618bac42487387a921b37d72a7dc1de491da63a779b0940260178d78e512": {
+        "dsk": "dawn_vesta_grv_icq0256_v1.bds",
+        "pck": "dawn_vesta_grv221108_v1.tpc",
+        "pck_sha256": "bb17489f6d933124b502a3a9a5e3491a0d94ab34bb06a7addfa760bd8c681278",
+    },
+}
+
+# Kernel-pool variables that set the IAU_VESTA orientation (SPICE PCK required reading).
+ORIENTATION_SUFFIXES = ("POLE_RA", "POLE_DEC", "PM", "NUT_PREC_RA", "NUT_PREC_DEC",
+                        "NUT_PREC_PM", "NUT_PREC_ANGLES", "CONSTANTS_REF_FRAME",
+                        "CONSTANTS_JED_EPOCH")
+
+
+class KernelSetError(RuntimeError):
+    """The loaded kernels are not an allowed set (shape/pole pair, camera frame, coverage)."""
+
+
+class FC2PointingUnavailable(RuntimeError):
+    """No FC2 CK epoch close enough to the image time: the image has no pointing."""
+
+
+def sha256_file(path: str | Path) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def loaded_kernels() -> list[dict]:
+    """Every loaded kernel in load order: file, type (SPK, CK, PCK, DSK, TEXT, META, ...)."""
+    out = []
+    for i in range(spiceypy.ktotal("ALL")):
+        f, typ, source, _handle = spiceypy.kdata(i, "ALL")
+        out.append({"file": _as_str(f), "type": _as_str(typ), "source": _as_str(source)})
+    return out
+
+
+def text_kernel_assignments(path: str | Path) -> dict[str, list]:
+    """Variables assigned in a text kernel's data blocks (\\begindata ... \\begintext), in
+    file order; '+=' appends. Numbers (D or E exponents) become floats, the rest strings.
+    Comment blocks are ignored, so a kernel that only names a variable in its comments
+    (dawn_v16.tf names the Vesta pole) assigns nothing."""
+    import re
+
+    lines, on = [], False
+    for line in Path(path).read_text(errors="replace").splitlines():
+        s = line.strip()
+        if s.startswith("\\begindata"):
+            on = True
+        elif s.startswith("\\begintext"):
+            on = False
+        elif on:
+            lines.append(line)
+    blob = "\n".join(lines)
+    value = r"(\((?:'(?:[^']|'')*'|[^)'])*\)|'(?:[^']|'')*'|[^\s()]+)"
+    tokens = re.compile(r"'(?:[^']|'')*'|[^\s,()]+")
+    out: dict[str, list] = {}
+    for m in re.finditer(r"([^\s=+()']+)\s*(\+?=)\s*" + value, blob):
+        vals = []
+        for t in tokens.findall(m.group(3)):
+            if t.startswith("'"):
+                vals.append(t[1:-1].replace("''", "'"))
+            else:
+                try:
+                    vals.append(float(t.replace("D", "E").replace("d", "e")))
+                except ValueError:
+                    vals.append(t)
+        if m.group(2) == "+=":
+            out.setdefault(m.group(1), []).extend(vals)
+        else:
+            out[m.group(1)] = vals
+    return out
+
+
+def _pool_values(name: str) -> list | None:
+    try:
+        res = spiceypy.dtpool(name)          # spiceypy raises NotFoundError when absent
+    except spiceypy.utils.exceptions.NotFoundError:
+        return None
+    if len(res) == 3:                        # older spiceypy: (found, n, type)
+        found, n, typ = res
+        if not found:
+            return None
+    else:
+        n, typ = res
+    if _as_str(typ) == "N":
+        return [float(x) for x in spiceypy.gdpool(name, 0, n)]
+    return [_as_str(x) for x in spiceypy.gcpool(name, 0, n)]
+
+
+def check_shape_pole_pair(body_fixed_frame: str, pairs: dict | None = None) -> dict:
+    """Raise KernelSetError unless exactly one DSK is loaded, it and the loaded pole/PM file
+    are a KNOWN_SHAPE_POLE_PAIRS pair, the DSK is in body_fixed_frame around Vesta, and the
+    Vesta orientation in the kernel pool is exactly that file's (no later or earlier kernel
+    adds or overrides a coefficient). Returns the pair with both sha256."""
+    pairs = KNOWN_SHAPE_POLE_PAIRS if pairs is None else pairs
+    kernels = loaded_kernels()
+    bpck = [k["file"] for k in kernels if k["type"] == "PCK"]
+    if bpck:                       # a binary PCK would override the text pole/PM silently
+        raise KernelSetError(f"binary PCK(s) loaded ({[Path(f).name for f in bpck]}): the Vesta "
+                             "orientation must come from the registered text pole/PM file only")
+    dsks = [k["file"] for k in kernels if k["type"] == "DSK"]
+    if len(dsks) != 1:
+        raise KernelSetError(f"{len(dsks)} DSKs loaded ({dsks}); exactly one is allowed")
+    dsk = dsks[0]
+    dsk_sha = sha256_file(dsk)
+    pair = pairs.get(dsk_sha)
+    if pair is None:
+        raise KernelSetError(f"DSK {dsk} (sha256 {dsk_sha}) is not a known shape/pole pair "
+                             f"(KNOWN_SHAPE_POLE_PAIRS); refusing to trace with it")
+    texts = [k["file"] for k in kernels if k["type"] == "TEXT"]
+    shas = [sha256_file(f) for f in texts]
+    if pair["pck_sha256"] not in shas:
+        raise KernelSetError(f"DSK {Path(dsk).name} needs pole file {pair['pck']} "
+                             f"(sha256 {pair['pck_sha256']}), which is not loaded")
+    i_pck = len(shas) - 1 - shas[::-1].index(pair["pck_sha256"])
+    pck = texts[i_pck]
+    keys = {f"BODY{VESTA_ID}_{s}" for s in ORIENTATION_SUFFIXES}
+    for f in texts[i_pck + 1:]:
+        hit = sorted(keys & set(text_kernel_assignments(f)))
+        if hit:
+            raise KernelSetError(f"{f}, loaded after the pole file {Path(pck).name}, assigns {hit}")
+    ref = text_kernel_assignments(pck)
+    for k in sorted(keys):
+        pool, want = _pool_values(k), ref.get(k)
+        if pool is None and want is None:
+            continue
+        if pool is None or want is None or len(pool) != len(want) or any(
+                (a != b) if isinstance(a, str) or isinstance(b, str) else
+                not math.isclose(a, b, rel_tol=1e-15, abs_tol=0.0) for a, b in zip(pool, want)):
+            raise KernelSetError(f"kernel pool {k} = {pool} is not the pole file's {want} "
+                                 f"({Path(pck).name}): another kernel sets it")
+    # the DSK's own frame and centre, every segment
+    _typ, _src, handle = spiceypy.kinfo(dsk)[:3]
+    dladsc, found, frame, n_seg = spiceypy.dlabfs(handle), True, None, 0
+    while found:
+        descr = spiceypy.dskgd(handle, dladsc)
+        frame = _as_str(spiceypy.frmnam(int(descr.frmcde)))
+        n_seg += 1
+        if frame != body_fixed_frame or int(descr.center) != VESTA_ID:
+            raise KernelSetError(f"DSK {Path(dsk).name} segment {n_seg} is in frame {frame!r} around "
+                                 f"{int(descr.center)}; the engine traces in {body_fixed_frame!r} "
+                                 f"around {VESTA_ID}")
+        try:
+            dladsc = spiceypy.dlafns(handle, dladsc)
+        except spiceypy.utils.exceptions.NotFoundError:
+            found = False
+        else:
+            found = dladsc is not None
+    return {"dsk": Path(dsk).name, "dsk_sha256": dsk_sha, "pck": Path(pck).name,
+            "pck_sha256": pair["pck_sha256"], "dsk_frame": frame}
+
+
+def ck_frame_intervals(frame: str) -> tuple[int, np.ndarray]:
+    """For a CK-class frame: its CK id and the merged, sorted coverage intervals (ET, TDB)
+    of that id over every loaded CK. Raises KernelSetError for any other frame class (a TK
+    camera frame would take its pointing from the spacecraft CK: not allowed)."""
+    code = spiceypy.namfrm(frame)
+    if code == 0:
+        raise KernelSetError(f"camera frame {frame!r} is not defined")
+    _cent, frclss, clssid = spiceypy.frinfo(code)[:3]
+    if int(frclss) != 3:
+        raise KernelSetError(f"camera frame {frame!r} is class {int(frclss)}, not 3 (CK): its "
+                             "pointing would not come from the FC2 CK. Load the grv221108 set "
+                             f"({DEFAULT_METAKERNEL.name}), whose dawn_v16.tf makes DAWN_FC2 a CK frame")
+    ck_id = int(clssid)
+    rows = []
+    files = [k["file"] for k in loaded_kernels()
+             if k["type"] == "CK" and ck_id in [int(x) for x in spiceypy.ckobj(k["file"])]]
+    if len(files) > 1:             # a second camera CK would be silent fallback pointing
+        raise KernelSetError(f"{len(files)} loaded CKs hold camera frame {frame!r} (CK id {ck_id}): "
+                             f"{[Path(f).name for f in files]}; exactly one is allowed")
+    for f in files:
+        k = {"file": f}
+        cell = spiceypy.cell_double(_CK_COVER_CELL)
+        spiceypy.ckcov(k["file"], ck_id, False, "INTERVAL", 0.0, "TDB", cover=cell)
+        rows += [spiceypy.wnfetd(cell, i) for i in range(spiceypy.wncard(cell))]
+    merged: list[list[float]] = []
+    for a, b in sorted(rows):              # union over files: overlaps would confuse the snap
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    iv = np.array(merged, dtype=np.float64).reshape(-1, 2)
+    if len(iv) == 0:
+        raise KernelSetError(f"no loaded CK covers camera frame {frame!r} (CK id {ck_id})")
+    return ck_id, iv
+
+
+def snap_to_intervals(et: float, intervals: np.ndarray) -> float:
+    """The epoch inside the coverage intervals closest to et (et itself if covered)."""
+    starts, ends = intervals[:, 0], intervals[:, 1]
+    i = int(np.searchsorted(starts, et, side="right")) - 1
+    best = None
+    for j in (i, i + 1):
+        if 0 <= j < len(intervals):
+            t = min(max(et, starts[j]), ends[j])
+            if best is None or abs(t - et) < abs(best - et):
+                best = t
+    return float(best)
+
+
 def write_orientation_manifest(output_root: str | Path) -> Path:
     """Collect every <image_id>_orientation.json sidecar under output_root into
     output_root/orientation_manifest.csv (one row per image). Downstream builds must use
@@ -340,7 +599,9 @@ def write_orientation_manifest(output_root: str | Path) -> Path:
     import json
 
     output_root = Path(output_root)
-    rows = [json.loads(p.read_text()) for p in sorted(output_root.rglob("*_orientation.json"))]
+    rows = [{k: json.dumps(v) if isinstance(v, (list, dict)) else v
+             for k, v in json.loads(p.read_text()).items()}
+            for p in sorted(output_root.rglob("*_orientation.json"))]
     path = output_root / "orientation_manifest.csv"
     pd.DataFrame(rows).to_csv(path, index=False)
     return path
@@ -353,13 +614,33 @@ def _code_commit() -> str:
 
     if os.environ.get("GEOMETRY_CODE_COMMIT"):
         return os.environ["GEOMETRY_CODE_COMMIT"]
+    here = str(Path(__file__).resolve().parent)
     try:
-        return subprocess.run(
-            ["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "--short", "HEAD"],
+        commit = subprocess.run(
+            ["git", "-C", here, "rev-parse", "--short", "HEAD"],
             capture_output=True, text=True, timeout=10, check=True,
         ).stdout.strip()
     except Exception:
         return "unknown"
+    paths = [str(REPO_ROOT / p) for p in CODE_COMMIT_PATHS]
+    try:
+        # uncommitted engine / grind code or kernel files: the commit alone would not say
+        # what ran, so the suffix carries a hash of the uncommitted changes (two different
+        # dirty trees never share a code_commit, so neither can license the other's grind)
+        dirty = subprocess.run(
+            ["git", "-C", here, "status", "--porcelain", "--", *paths],
+            capture_output=True, text=True, timeout=10, check=True,
+        ).stdout.strip()
+        if not dirty:
+            return commit
+        diff = subprocess.run(
+            ["git", "-C", here, "diff", "HEAD", "--", *paths],
+            capture_output=True, text=True, timeout=30, check=True,
+        ).stdout
+    except Exception:
+        return commit + "+status-unknown"
+    h = hashlib.sha256((dirty + "\n" + diff).encode()).hexdigest()[:12]
+    return f"{commit}+dirty-{h}"
 
 
 def compute_pixel_solid_angles(rays: np.ndarray) -> np.ndarray:
@@ -484,20 +765,16 @@ class GeometryEngine:
         self.output_dir = self.data_root / output_subdir
         self._planetaryimage = _load_planetaryimage_module()
 
-        requested_metakernel_path = Path(metakernel_path)
-        dynamic_metakernel_path = self.spice_dir / "dawn_dynamic.tm"
-        
-        if dynamic_metakernel_path.exists():
-            self.metakernel_path = dynamic_metakernel_path
-            logging.info("Preferring dynamic SPICE metakernel: %s", self.metakernel_path)
-        else:
-            self.metakernel_path = requested_metakernel_path
-            logging.info("Dynamic metakernel not found; using requested: %s", self.metakernel_path)
-
+        # Exactly the metakernel given (Dec 2026): no preference for <data_root>/spice_kernels/
+        # dawn_dynamic.tm, which listed every kernel in the folder (v11 FK with a TK camera
+        # frame, pck00010 + DSK 110825: bug #1). Production: DEFAULT_METAKERNEL.
+        self.metakernel_path = Path(metakernel_path)
         if not self.metakernel_path.exists():
             raise FileNotFoundError(f"Metakernel not found: {self.metakernel_path}")
+        logging.info("Loading SPICE metakernel (fixed kernel set): %s", self.metakernel_path)
 
         self._initialize_spice()
+        self.kernels = loaded_kernels()
 
         self.instrument = "DAWN_FC2"
         self.code_commit = _code_commit()
@@ -540,6 +817,20 @@ class GeometryEngine:
             _log_fatal_geometry_missing(f"camera FOV lookup failed for {self.instrument}", e)
             raise
 
+        # Pointing only from the camera's own CK (no TK frame, no spacecraft-CK fallback).
+        self.fc2_ck_id, self.fc2_ck_intervals = ck_frame_intervals(self.cam_frame)
+        logging.info("Camera frame %s: CK id %d, %d coverage intervals", self.cam_frame,
+                     self.fc2_ck_id, len(self.fc2_ck_intervals))
+        # Shape and pole must belong together (bug #1: DSK 110825 vs pck00010).
+        self.shape_pole_pair = (check_shape_pole_pair(self.body_fixed_frame)
+                                if "DSK" in method_upper else None)
+        self.kernel_set = {
+            "metakernel": str(self.metakernel_path.resolve()),
+            "metakernel_sha256": sha256_file(self.metakernel_path),
+            "kernels": [Path(k["file"]).name for k in self.kernels if k["type"] != "META"],
+            "shape_pole_pair": self.shape_pole_pair,
+        }
+
     def _initialize_spice(self) -> None:
         """Initialize SPICE from the explicitly configured metakernel."""
         try:
@@ -554,7 +845,28 @@ class GeometryEngine:
             raise RuntimeError(f"SPICE loaded but time conversion failed: {exc}") from exc
 
     def _extract_observation_et(self, image_label: Any) -> float:
-        """Extract mid-exposure ET from SCLK start count plus exposure duration."""
+        """The epoch the image is traced at: observation_epoch(label)['et']."""
+        return self.observation_epoch(image_label)["et"]
+
+    def observation_epoch(self, image_label: Any, image_id: str = "?") -> dict:
+        """Image time from the label (SCLK start + 0.193 s + exposure/2, ISIS
+        DawnFcCamera), then the nearest epoch the camera CK covers. Raises
+        FC2PointingUnavailable if that is more than FC2_CK_MAX_SNAP_S away: no fallback to
+        any other pointing."""
+        et_label = self._label_mid_exposure_et(image_label)
+        et = snap_to_intervals(et_label, self.fc2_ck_intervals)
+        snap = et - et_label
+        if abs(snap) > FC2_CK_MAX_SNAP_S:
+            raise FC2PointingUnavailable(
+                f"{image_id}: nearest FC2 CK epoch is {snap:+.3f} s from SCLK start + "
+                f"{FC2_CCD_CLEAR_DELAY_S} s + exposure/2 (allowed +-{FC2_CK_MAX_SNAP_S} s): "
+                "no FC2 pointing for this image")
+        return {"et": et, "et_label": et_label, "ck_snap_s": snap,
+                "time_rule": f"SCLK start + {FC2_CCD_CLEAR_DELAY_S} s + exposure/2, snapped to the "
+                             f"{self.cam_frame} CK (|snap| <= {FC2_CK_MAX_SNAP_S} s)"}
+
+    def _label_mid_exposure_et(self, image_label: Any) -> float:
+        """Mid-exposure ET: SCLK start count + FC2_CCD_CLEAR_DELAY_S + exposure / 2."""
         sclk_start = _find_label_value(image_label, "SPACECRAFT_CLOCK_START_COUNT")
         if sclk_start is None:
             raise ValueError("Could not resolve SPACECRAFT_CLOCK_START_COUNT from image label.")
@@ -574,7 +886,7 @@ class GeometryEngine:
         except (TypeError, ValueError) as exc:
             raise ValueError(f"Invalid EXPOSURE_DURATION value: {exposure_duration!r}") from exc
 
-        return start_et + 0.5 * exposure_seconds
+        return start_et + FC2_CCD_CLEAR_DELAY_S + 0.5 * exposure_seconds
 
     def _pixel_rays(self, image_shape: tuple[int, int], sample_axis: str) -> np.ndarray:
         """Build per-pixel camera rays from the IK pinhole model, checked against getfov()."""
@@ -664,8 +976,13 @@ class GeometryEngine:
                 return phase
         return "survey"
 
-    def compute_geometry(self, image_file_path: str) -> pd.DataFrame:
+    def compute_geometry(self, image_file_path: str, sample_axis: str | None = None) -> pd.DataFrame:
         """Compute incidence/emission/phase geometry for one calibrated image.
+
+        sample_axis: None (production) takes the column direction from SAMPLE_AXIS_BY_PHASE
+        for the image's phase. A value from SAMPLE_AXES overrides it, for diagnostic traces
+        only (e.g. tracing one image in both column directions); the override is recorded
+        in the orientation metadata as sample_axis_source="override".
 
         Output schema adds four area-related columns (float64, ingredients kept
         separately from the derived values so either projection can be re-audited or
@@ -693,7 +1010,15 @@ class GeometryEngine:
         image_id = image_path.stem
         phase_subdir = self._phase_subdir_from_image_path(image_path)
         orientation_phase = self._strict_phase_from_image_path(image_path)
-        sample_axis = sample_axis_for_phase(orientation_phase)  # raises before any SPICE work
+        if sample_axis is None:
+            sample_axis = sample_axis_for_phase(orientation_phase)  # raises before any SPICE work
+            sample_axis_source = "phase_table"
+        else:
+            if sample_axis not in SAMPLE_AXES:
+                raise ValueError(f"sample_axis must be one of {SAMPLE_AXES}, got {sample_axis!r}")
+            sample_axis_source = "override"
+            logging.warning("Sample axis OVERRIDDEN for %s: %s (phase table: %s)", image_id, sample_axis,
+                            SAMPLE_AXIS_BY_PHASE.get(orientation_phase))
         logging.info("Computing geometry for image: %s", image_id)
 
         # GRANULAR ERROR OBSERVABILITY EXTRACTION STAGES
@@ -709,7 +1034,8 @@ class GeometryEngine:
 
         # Stage 2: Ephemeris Time SCLK Derivation
         try:
-            et = self._extract_observation_et(pds_img.label)
+            epoch = self.observation_epoch(pds_img.label, image_id)
+            et = epoch["et"]
         except Exception as e:
             _log_fatal_geometry_missing(f"Spacecraft Clock to ET execution lookup failed for image id: {image_id}", e)
             raise
@@ -810,7 +1136,12 @@ class GeometryEngine:
         )
         orientation.update(
             image_id=image_id, phase=orientation_phase, sample_axis=sample_axis,
+            sample_axis_source=sample_axis_source,
             expected_verdict="as_is", code_commit=self.code_commit,
+            surface_method=self.surface_intercept_method,
+            kernel_fingerprint=kernel_fingerprint()["sha256"],
+            et=epoch["et"], et_label=epoch["et_label"], ck_snap_s=epoch["ck_snap_s"],
+            time_rule=epoch["time_rule"], **self.kernel_set,
         )
         log = logging.info if orientation["status"] == "PASS" else logging.error
         log("Orientation check %s: %s (corr as-is %.3f / x-flip %.3f, IoU %.3f / %.3f, axis %s)",
