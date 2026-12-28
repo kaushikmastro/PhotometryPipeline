@@ -100,7 +100,8 @@ def main() -> None:
     from photometry_etl.etl.registration_gate import RegistrationGateError, check_grind
     try:
         check_grind(os.environ.get("REGISTRATION_GATE"), worklist, data_root=DATA_ROOT,
-                    metakernel_path=METAKERNEL, surface_method=SURFACE_METHOD)
+                    metakernel_path=METAKERNEL, surface_method=SURFACE_METHOD,
+                    output_root=output_root)
     except RegistrationGateError as exc:
         logging.critical("%s", exc)
         sys.exit(2)

@@ -201,7 +201,8 @@ def main():
     try:
         check_grind(args.registration_gate, worklist, data_root=args.data_root,
                     metakernel_path=args.metakernel,
-                    surface_method=SURFACE_METHOD_MAPPING.get(args.mode, "ELLIPSOID"))
+                    surface_method=SURFACE_METHOD_MAPPING.get(args.mode, "ELLIPSOID"),
+                    output_root=target_output_root)
     except RegistrationGateError as exc:
         logging.critical("%s", exc)
         sys.exit(2)
