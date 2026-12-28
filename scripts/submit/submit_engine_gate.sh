@@ -43,13 +43,16 @@ tocopy () { local s=$1 d=$2 f k ok; mkdir -p "$d" || return 1
   done; }
 for id in $IMGS; do for e in IMG LBL; do stage $D/calibrated_raw_images/$PH/$id.$e $RAW/; done; done
 source ~/miniforge3/etc/profile.d/conda.sh; conda activate photomc_env
-# pilot batches of <= 10 (run_geometry refuses more without a gate)
+# pilot batches of <= 10; run_geometry counts the images already in the output dir too, so the
+# 20 Survey images pass ungated only because they are the fixed PILOT_IMAGES set
 i=0; for id in $IMGS; do echo $RAW/$id.IMG >> $L/lists/batch_$((i / 10)).txt; i=$((i + 1)); done
 T0=$(date +%s)
 for b in $L/lists/batch_*.txt; do
   t=$(date +%s)
   python -u scripts/geometry/run_geometry.py --data-root $L/data --metakernel $MK --mode DSK256 \
-      --output-subdir geometry/gate --image-list $b --workers 4 || { echo "TRACE FAILED ($b)"; RC_T=1; }
+      --output-subdir geometry/gate --image-list $b --workers 4; e=$?
+  [ $e = 2 ] && { echo "GATE REFUSED this pilot ($b): more than 10 images outside the phase's PILOT_IMAGES; stopping"; exit 2; }
+  [ $e = 0 ] || { echo "TRACE FAILED ($b)"; RC_T=1; }
   echo "batch $(basename $b): $(wc -l < $b) images in $(( $(date +%s) - t )) s (4 workers)"
 done
 T1=$(date +%s); echo "trace wall time $((T1 - T0)) s for $NIMG images, 4 workers"

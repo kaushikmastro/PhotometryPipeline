@@ -545,7 +545,7 @@ def test_sample_axis_override_rejects_unknown_axis(engine, tmp_path: Path) -> No
         engine.compute_geometry(str(image), sample_axis="col0_flipped")
 
 
-def test_parquet_records_kernel_fingerprint_and_grind_gate(engine, tmp_path: Path) -> None:
+def test_parquet_records_kernel_fingerprint_and_grind_gate(engine, tmp_path: Path, monkeypatch) -> None:
     """Every parquet carries the fingerprint of the kernel pool it was traced with, and
     check_grind computes the same fingerprint for a grind with the same metakernel: a gate
     made from this pilot is accepted, one with another fingerprint is refused."""
@@ -583,10 +583,23 @@ def test_parquet_records_kernel_fingerprint_and_grind_gate(engine, tmp_path: Pat
                                      kernel_fingerprint=fp["sha256"])
     # check_grind itself: loads the grind's kernels fresh and must fingerprint them exactly as
     # the engine that traced the pilot did (ELLIPSOID, so the verdict is "exempt")
+    geo_root = tmp_path / "data" / "geometry"
     r = rg.check_grind(None, images, data_root=tmp_path / "data", metakernel_path=mk,
-                       surface_method="ELLIPSOID")
+                       surface_method="ELLIPSOID", output_root=geo_root)
     assert r["status"] == "exempt"
     assert r["kernel_fingerprint"] == fp["sha256"]      # same metakernel -> same fingerprint
+    # check_grind hands the gate the whole scope: the worklist plus the parquet already there
+    seen = {}
+
+    def _spy(gate_path, **kw):
+        seen.update(kw)
+        return {"status": "spy"}
+
+    new = str(image.with_name("FC21B0000008_11236000100F1B.IMG"))
+    monkeypatch.setattr(rg, "require_registration_gate", _spy)
+    rg.check_grind(None, [new], data_root=tmp_path / "data", metakernel_path=mk,
+                   surface_method="ELLIPSOID", output_root=geo_root)
+    assert seen["image_ids"] == sorted([image.stem, Path(new).stem]) and seen["n_images"] == 2
 
 
 # ---------------------------------------------------------------------------

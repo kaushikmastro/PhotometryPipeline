@@ -132,6 +132,62 @@ def test_no_gate_pilot_vs_grind():
         rg.require_registration_gate(None, **{**GRIND, "n_images": rg.PILOT_MAX_IMAGES + 1})
 
 
+def _ids(n, start=0):
+    return [f"FC21B{9000000 + start + k:07d}_11230000000F1B" for k in range(n)]
+
+
+@pytest.mark.parametrize("n_existing, allowed", [(9, True), (10, False)])
+def test_split_grind_counts_geometry_already_in_the_output(tmp_path, n_existing, allowed):
+    """The pilot exemption counts the call's worklist plus the parquets already in the output
+    directory: a grind split into calls of <= PILOT_MAX_IMAGES into one directory is gated."""
+    out = tmp_path / "geometry" / "survey"
+    out.mkdir(parents=True)
+    for i in _ids(n_existing):
+        (out / f"{i}_geometry.parquet").write_bytes(b"")
+    (out / "orientation_manifest.csv").write_text("")       # not an image
+    call = [f"/data/calibrated_raw_images/survey/{i}.IMG" for i in _ids(1, start=500)]
+    scope = rg.images_in_scope(call + call, tmp_path / "geometry")   # duplicates count once
+    assert len(scope) == n_existing + 1
+    kw = {**GRIND, "n_images": len(scope), "image_ids": scope}
+    if allowed:
+        assert rg.require_registration_gate(None, **kw)["status"] == "pilot"
+    else:
+        with pytest.raises(rg.RegistrationGateError, match="already in its output directory"):
+            rg.require_registration_gate(None, **kw)
+
+
+def test_parallel_ungated_pilots_into_one_directory_share_a_ledger(tmp_path):
+    """Pilot calls that start before any of them has written a parquet (parallel jobs into one
+    directory) still count each other: each reserves its images in the directory's ledger
+    under a lock, so the third call of 4 (12 in scope) is refused, and a repeated call of
+    already reserved images does not count them twice."""
+    out = tmp_path / "geometry"
+    kw = {k: v for k, v in GRIND.items() if k != "n_images"}
+    calls = [[f"/data/calibrated_raw_images/survey/{i}.IMG" for i in _ids(4, start=10 * c)]
+             for c in range(3)]
+    assert rg._ungated_pilot(calls[0], out, kw)["n_images"] == 4
+    assert rg._ungated_pilot(calls[1], out, kw)["n_images"] == 8
+    assert rg._ungated_pilot(calls[1], out, kw)["n_images"] == 8          # same images again
+    with pytest.raises(rg.RegistrationGateError, match="12 images in scope"):
+        rg._ungated_pilot(calls[2], out, kw)
+    ledger = (out / rg.PILOT_LEDGER).read_text().split()
+    assert sorted(ledger) == sorted(_ids(4) + _ids(4, start=10))          # refused call not reserved
+
+
+def test_fixed_pilot_set_may_exceed_ten_images_and_nothing_else():
+    fixed = list(rg.PILOT_IMAGES["survey"])
+    assert len(fixed) == 20 and set(rg.GATE_IMAGES["survey"]) <= set(fixed)
+    ok = {**GRIND, "n_images": 20, "image_ids": fixed}
+    assert rg.require_registration_gate(None, **ok)["status"] == "pilot"
+    for bad in ({**ok, "image_ids": fixed[:19] + _ids(1), "n_images": 20},          # one outsider
+                {**ok, "image_ids": fixed + _ids(1), "n_images": 21},
+                {**ok, "phases": {"hamo"}},                                          # other phase
+                {**ok, "phases": {"survey", "hamo"}},
+                {**ok, "image_ids": None}):                                          # no ids given
+        with pytest.raises(rg.RegistrationGateError, match="no --registration-gate"):
+            rg.require_registration_gate(None, **bad)
+
+
 def test_ellipsoid_grind_is_exempt():
     assert rg.require_registration_gate(None, **{**GRIND, "surface_method": "ELLIPSOID"})["status"] == "exempt"
 
