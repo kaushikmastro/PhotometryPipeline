@@ -7,10 +7,10 @@ Status: **OPEN** = cause or fix unknown; **SUSPECTED** = seen, not confirmed;
 
 | # | bug | effect | how found | fix | products affected | guarding test | status |
 |---|---|---|---|---|---|---|---|
-| 1 | Survey v2 geometry misregistered (frame/pole of the 110825 DSK vs pck00010) | interior topography ~12 km (median 47 px) from where the geometry puts it; per-pixel i, e off by median ~7 deg (p90 ~20) | crater check (`check_registration.py`, job 27098060, Dec 23 2026) | `7238ebf` (branch `fix/geometry-grv221108`): the engine loads only the fixed metakernel `kernels/dawn_vesta_grv221108_v1.tm` (the gravity-team grv221108 set: FK dawn_v16, FC2 CK, Dawn + Vesta SPKs, PCK, DSK icq0256), refuses an unregistered DSK/pole pair and traces at the FC2 CK epoch. **Engine gate PASS** (job 27117453, the engine itself, 20 Survey images): median 0.12 px, 20/20 accepted, common rotation 0.016 deg (F-test p 0.022, 0.15 px rms: not significant), crater gate 5/5 (`outputs/engine_gate/survey20_7238ebf/`); identical to variant e (\|di\|, \|de\| = 0.0). **Not an independent check:** icq0256 is an SPC shape built from these FC images with the same grv orbit and pointing, so 0.12 px shows the set is self-consistent; no Survey image is truly held out from the shape | Survey v2 (all letters) and everything from it: golden cubes `*_v2*`, nocut fits, ratio maps; HAMO/LAMO too (same DSK + PCK) | `test_geometry_synthetic_spice.py::test_shape_pole_pair_guard`, `test_engine_loads_only_the_given_metakernel`, `test_known_pairs_registry_is_the_grv221108_set`; slow `test_registration_gate.py::test_survey_registration_gate_real_images` (still fails on v2); grind gate in `run_geometry.py` | **FIXED in the engine**; no product regenerated yet (old vs new on 50 images: `outputs/compare_v2_grv/c50_5d2859c/`) |
+| 1 | Survey v2 geometry misregistered (frame/pole of the 110825 DSK vs pck00010) | interior topography ~12 km (median 47 px) from where the geometry puts it; per-pixel i, e off by median ~7 deg (p90 ~20) | crater check (`check_registration.py`, job 27098060, Dec 23 2026) | `7238ebf` (branch `fix/geometry-grv221108`): the engine loads only the fixed metakernel `kernels/dawn_vesta_grv221108_v1.tm` (the gravity-team grv221108 set: FK dawn_v16, FC2 CK, Dawn + Vesta SPKs, PCK, DSK icq0256), refuses an unregistered DSK/pole pair and traces at the FC2 CK epoch. **Engine gate PASS** (job 27117453, the engine itself, 20 Survey images): median 0.12 px, 20/20 accepted, common rotation 0.016 deg (F-test p 0.022, 0.15 px rms: not significant), crater gate 5/5 (`outputs/engine_gate/survey20_7238ebf/`); identical to variant e (\|di\|, \|de\| = 0.0). **Not an independent check:** icq0256 is an SPC shape built from these FC images with the same grv orbit and pointing, so 0.12 px shows the set is self-consistent; no Survey image is truly held out from the shape | Survey v2 (all letters) and everything from it: golden cubes `*_v2*`, nocut fits, ratio maps; HAMO/LAMO too (same DSK + PCK) | `test_geometry_synthetic_spice.py::test_shape_pole_pair_guard`, `test_engine_loads_only_the_given_metakernel`, `test_known_pairs_registry_is_the_grv221108_set`; slow `test_registration_gate.py::test_survey_registration_gate_real_images` (still fails on v2); grind gate in `run_geometry.py` | **FIXED; Survey regenerated (v3, Dec 28)**: `geometry/grv221108_icq0256_v3/survey` (1,120 images, 1,097 PASS; crater check 40/40, median 0.12 px), cubes `*_grv221108_v3_nocut`; v2 superseded ("Survey v3"). HAMO/LAMO not regenerated (old vs new on 50 images: `outputs/compare_v2_grv/c50_5d2859c/`) |
 | 2 | ~8 px left after the a1 pole | limb and interior agree to 1-4 px in a1 | re-trace test (jobs 27098294-7) | d (FK v16 + FC2 CK, old DSK, a1 pole) still 7.9 px; **e (whole grv221108 set) 0.12 px**: the old DSK/PCK/SPK combination, not the CK alone, carries the error | same as #1 | same as #1 | **explained by #1's fix candidate**; which kernel of the set matters is untested |
 | 3 | X-mirror: column direction differs between phases | Survey (pre-fix) geometry mirrored; corr(iof, LS) +0.45 vs -0.26 | DSK pilot FC21B0006203, Oct 2026 | `a94b0cb` (PR #16, wrong for HAMO/LAMO) → `554815b` (PR #17, per-phase axis + per-image `orientation_check`), `1eda8de` | every pre-fix Survey product (regenerated as v2) | `test_geometry_synthetic_spice.py` (analytic sphere per phase, pre-fix replay), `orientation_check` PASS-only rule | **FIXED** by table; since `7238ebf` all three phases are col0_minus_x (row 4); the old HAMO/LAMO col0_plus_x came from misregistered v1 products (likely); RC/approach unconfigured (raise) |
-| 13 | grv221108 FC2 CK has no epoch for some images | the engine cannot trace them: no FC2 CK epoch within 0.02 s of SCLK start + 0.193 s + exposure/2. Uncovered: Survey 4/1,124, HAMO 279/5,547 (incl. all 199 HAMO-1 F1B of DOY 246-264), LAMO 1,594/10,443 (incl. all 192 F1B of DOY 312-345; 9 of them have an epoch 20-22 ms off) | CK pre-check for the direction test, Dec 24 2026 | engine raises `FC2PointingUnavailable` and writes nothing (no fallback pointing). List `outputs/direction_test/fc2_ck_uncovered_engine_rule.csv` (from census job 27110542, `fc2_ck_coverage_grv221108_r2.csv`; the first attempt, job 27105940, left an empty file); both copied to `/scratch/kaushim07/vesta_data/direction_test/` | any grv221108 rebuild | `test_image_without_fc2_ck_epoch_raises_and_writes_nothing`, `test_tk_camera_frame_is_refused` | **OPEN** (those images have no geometry) |
+| 13 | grv221108 FC2 CK has no epoch for some images | the engine cannot trace them: no FC2 CK epoch within 0.02 s of SCLK start + 0.193 s + exposure/2. Uncovered: Survey 4/1,124, HAMO 279/5,547 (incl. all 199 HAMO-1 F1B of DOY 246-264), LAMO 1,594/10,443 (incl. all 192 F1B of DOY 312-345; 9 of them have an epoch 20-22 ms off) | CK pre-check for the direction test, Dec 24 2026 | engine raises `FC2PointingUnavailable` and writes nothing (no fallback pointing). List `outputs/direction_test/fc2_ck_uncovered_engine_rule.csv` (from census job 27110542, `fc2_ck_coverage_grv221108_r2.csv`; the first attempt, job 27105940, left an empty file); both copied to `/scratch/kaushim07/vesta_data/direction_test/` | any grv221108 rebuild | `test_image_without_fc2_ck_epoch_raises_and_writes_nothing`, `test_tk_camera_frame_is_refused` | **OPEN** (those images have no geometry; the Survey v3 grind refused exactly the 4 predicted: FC21B0004430, 5448, 6121, 6628) |
 | 4 | HAMO/LAMO column direction never verified with craters | if the table is wrong for some images, their geometry is mirrored | `xmirror_classification.csv` MIRRORED labels outside Survey (unchecked) | direction test under variant e, both axes, 5 HAMO + 5 LAMO (`submit_direction_test.sh`, jobs 27105910/11/13, 27110541). **HAMO:** col0_minus_x orientation PASS 5/5, crater 3/5 accepted (0.8, 2.0, 5.6 px; gate FAIL on the 80 % rule); col0_plus_x orientation FAILED 5/5, crater 0/5. **LAMO:** col0_minus_x orientation PASS 5/5 (corr lead 0.49-1.43), col0_plus_x FAILED 5/5; crater 0/5 accepted in both directions (peaks 0.03-0.08: the check cannot see LAMO-scale topography in this shape model). `7238ebf` sets HAMO and LAMO to col0_minus_x (like Survey). Old (dawn_dynamic.tm) and grv FC2 attitudes agree to 0.001-0.012 deg on 13 images, so the old +X evidence (v1 products) was not an attitude flip; likely the ~12 km misregistration plus the ET bug confused the v1 orientation checks (hypothesis, untested) | HAMO/LAMO (not regenerated yet) | `test_sample_axis_for_configured_phases`, synthetic sphere per phase | **FIXED by table, evidence: HAMO orientation + crater, LAMO orientation only** |
 | 5 | EXPOSURE_DURATION read as seconds (pvl Quantity in ms) | mid-exposure ET 4-10 s late: Survey 0.9-3.6 px, HAMO 6.6-7.4 px, LAMO 34-49 px | job 26689818 | `a94b0cb` (`exposure_duration_seconds`) | all phases; Survey regenerated (v2); **HAMO/LAMO, QGIS corrections, approach golden not regenerated** | `test_mid_exposure_et_converts_milliseconds` | **FIXED**, products partly stale |
 | 14 | 193 ms CCD-clearing delay missing from the image time | ET 0.193 s early (exposure starts 193 ms after the SCLK start count; ISIS `DawnFcCamera.cpp`); ~0.05 px in Survey | grv FC2 CK epochs sit 0.193-0.204 s after our old mid-exposure ET (kernel probe, Dec 24); residual CK - (start + 0.193 + exp/2): Survey 0 to +12 ms, HAMO -20 to +14, LAMO -18 to +22 (census) | `7238ebf`: ET = SCLK start + 0.193 s + exposure/2, then the nearest FC2 CK epoch within 0.02 s | every product before `7238ebf` | `test_mid_exposure_et_converts_milliseconds`, `test_observation_epoch_is_the_fc2_ck_epoch_near_the_isis_time` | **FIXED** in the engine, products not regenerated |
@@ -154,6 +154,9 @@ with the per-phase code (tagged with the commit), keep only PASS images, rebuild
 `DR_survey_gaskell_dsk256_110825_v2.parquet` and the i,e<50 golden cube, then refit Case 1.
 HAMO/LAMO only after their ET-shifted products are judged worth regrinding. Never overwrite
 the old products; keep the `pre-mirror-fix` tag for comparison.
+**Survey done (Dec 28, v3):** regenerated with the grv221108 engine into
+`geometry/grv221108_icq0256_v3/survey/` with golden cubes `*_grv221108_v3_nocut` (no silver
+layer, no fit); see "Survey v3" below. v2 is superseded. Refit: the user's notebooks.
 
 **Validation rule for any new or regenerated geometry:** use only images whose
 `orientation_check` status is PASS (corr(iof, LS) as-is beats x-flipped by ≥ 0.05 without
@@ -168,7 +171,10 @@ Dec 24: the Dawn gravity-team kernel set grv221108 (FK v16, FC2 CK, orbit, PCK, 
 registers to 0.12 px (variant e; self-consistent, not independent: the DSK is SPC from the
 same images); the FC2 CK alone does not (variant d, 7.9 px). Dec 25: e is in the engine
 (`7238ebf`) and the engine itself passes the gate (20 images, 0.12 px, no rotation; job
-27117453). No product is regenerated yet: a full grind needs the user's go. Details under "Survey v2: frame, version letters, ratio maps, pole check" below.
+27117453). **Dec 28: resolved for Survey.** The full Survey grind with the engine (v3, main
+`4db1e81`, gate job 27131774) passes the crater check on 40 random PASS images used in no earlier check
+(40/40, median 0.12 px; still self-consistency, not independence: icq0256 is built from these images); see "Survey v3" below. HAMO/LAMO are still on the misregistered kernels.
+Details of the check under "Survey v2: frame, version letters, ratio maps, pole check" below.
 
 ## CRITICAL: Hapke macroscopic-roughness bug (Oct 2026)
 
@@ -245,7 +251,8 @@ on `13a2955~1`, the geometry tests on tag `pre-mirror-fix`):
 | `test_registration_gate.py` (Dec 2026) | registration (bug #1): gate rule, grind licensing (fingerprint/commit/phase/override/loosened rule refused), crater measurement on synthetic shifts and a mirrored control; **slow: the 5 fixed Survey images, median <= 3 px** (fails on v2 and on every re-trace so far) | shift 0.25 px (comment in file) |
 | `..._synthetic_spice.py::test_observation_epoch_is_the_fc2_ck_epoch_near_the_isis_time`, `test_image_without_fc2_ck_epoch_raises_and_writes_nothing`, `test_tk_camera_frame_is_refused` (Dec 2026) | time (bug #13, #14): traced at the FC2 CK epoch within 0.02 s of the ISIS time, else raise and write nothing; a TK camera frame is refused | 1e-6 s |
 | `..._synthetic_spice.py::test_engine_loads_only_the_given_metakernel`, `test_parquet_records_kernels_and_epoch`, `test_shape_pole_pair_guard[10 cases], `test_pair_guard_compares_pool_values`, `test_pair_guard_refuses_a_binary_pck`, `test_second_camera_ck_is_refused`, `test_code_commit_hashes_uncommitted_changes`, `test_fc2_ck_snap_window_is_0_02_s`]`, `test_known_pairs_registry_is_the_grv221108_set`, `test_text_kernel_assignments_parses_data_blocks_only` (Dec 2026) | kernel set (bug #1): no dawn_dynamic.tm preference, kernels recorded, unknown DSK/pole pair, extra or overriding orientation keys, two DSKs, DSK (any segment) in another frame or around another body, a changed pool value, a binary PCK, a second FC2 CK all raise; snap window 0.02 s; dirty-tree hash. Mutation-checked Dec 27 (job 27131442): every guard has a test that fails when it is removed | — |
-| `..._synthetic_spice.py::test_sample_axis_override_*`, `test_parquet_records_kernel_fingerprint_and_grind_gate` | direction override traces the other column direction and is recorded; parquet fingerprint == the grind's fingerprint for the same metakernel | angles 1e-5 deg |
+| `..._synthetic_spice.py::test_sample_axis_override_*`, `test_parquet_records_kernel_fingerprint_and_grind_gate` | direction override traces the other column direction and is recorded; parquet fingerprint == the grind's fingerprint for the same metakernel; check_grind passes the whole scope (worklist + parquets already in the output) to the gate | angles 1e-5 deg |
+| `test_registration_gate.py::test_split_grind_counts_geometry_already_in_the_output[9/10]`, `test_parallel_ungated_pilots_into_one_directory_share_a_ledger`, `test_fixed_pilot_set_may_exceed_ten_images_and_nothing_else` (Dec 28) | ungated-pilot gap: a grind split into calls of <= 10 into one directory (in sequence: parquets on disk; in parallel: the ledger) is refused at 11 images in scope; a repeated call is not counted twice; more than 10 ungated only for the phase's `PILOT_IMAGES` (one outsider, another phase, two phases or no ids: refused). On `4db1e81` they fail only because the functions are missing (jobs 27134258, 27138793); mutation-checked by the Dec 28 review (existing parquets ignored, only the worklist counted, set membership unchecked, two phases allowed, glob instead of rglob: each caught; "only the worklist counted" only by the spy in `test_parquet_records_kernel_fingerprint_and_grind_gate`) | — |
 
 The synthetic SPICE setup (`_write_kernels`): LSK, type-1 SCLK for -203, spherical Vesta
 (R = 250 km) with a fixed TK body frame, stationary Sun/Vesta/Dawn in a type-8 SPK, a
@@ -369,7 +376,7 @@ The `iof > 0.01` pre-filter (Config A of `scripts/utils/run_prelim_physfilter.py
 
 Without the shadow filter (full data): fRMS=24.975%, theta_bar=3.592°, w=0.3806 (from `prelim_physfilter_25799987.out`, Config B, 949 bins).
 
-**Results log:** fit results harvested from executed notebooks live in `results/hapke_case_regions.csv` (one row per notebook × case × weighting × dark_cut; `.md` beside it is regenerated, don't edit), values copied verbatim from saved outputs, blank = not printed.
+**Results log:** fit results harvested from executed notebooks live in `results/hapke_case_regions.csv` (**all rows to Dec 28 are on v2 cubes: superseded**, see "Survey v3") (one row per notebook × case × weighting × dark_cut; `.md` beside it is regenerated, don't edit), values copied verbatim from saved outputs, blank = not printed.
 Append a new run (read-only on the notebook, on a compute node): `python scripts/analysis/extract_notebook_results.py --notebooks <nb.ipynb ...> --dark-cut <label> --cube-must-contain <cube-name-part, e.g. _nocut> --output results/hapke_case_regions.csv` (existing keys are skipped; `--replace` overwrites; notebooks whose printed cube doesn't match are refused, so a stale run can't be logged under the wrong dark_cut).
 
 ## Data Sources
@@ -845,7 +852,94 @@ f_solar: 892.0 W/m²
   Primary source: Sierks et al. 2011 (F_solar not directly
   tabulated for F1 broadband; derived via spectral integration)
 
-## Survey v2: frame, version letters, ratio maps, pole check (Dec 2026)
+## Survey v3: the grv221108 regrind (Dec 27-28 2026) -- the current Survey product
+
+**What it is.** Every raw Survey image (1,124, all version letters) traced by the engine at
+main `4db1e81` (PR #32 merged) with the fixed kernel set `kernels/dawn_vesta_grv221108_v1.tm`
+(DSK icq0256 + `dawn_vesta_grv221108_v1.tpc`, FC2 CK pointing, ISIS time; frame as in "Frame
+from `7238ebf` on" below), DSK/UNPRIORITIZED, column direction from the phase table
+(col0_minus_x). No fit was run (fits: the user's notebooks).
+
+- **Gate** (job 27131774, `submit_engine_gate.sh` on the 20 engine-gate images, commit
+  `4db1e81`): crater gate 5/5, median 0.12 px, max 0.34 px; check_registration 20 images,
+  median 0.12 px, common rotation 0.016 deg (p 0.022, 0.15 px rms: not significant).
+  `outputs/engine_gate/survey20_main4db1e81/survey_gate.json` (fingerprint `f5cca1739d3d...`),
+  copy `<v3>/gate_survey20_main4db1e81.json`; geometry
+  `geometry/engine_gate_grv221108/survey20_main4db1e81/`.
+- **Grind** (jobs 27134240-27134247, `scripts/submit/grind_v3/`, 8 slices x 8 workers,
+  `--registration-gate` that JSON, batches of 16, each file copied to scratch with retries;
+  resumable). Output `/scratch/kaushim07/vesta_data/geometry/grv221108_icq0256_v3/survey/`
+  (`<v3>` below): **1,120 parquets + sidecars, 973,467,525 pixel rows**. Without geometry: the
+  4 images without an FC2 CK epoch, exactly those of the census (bug log #13):
+  FC21B0004430_11224210250F1C (+442.9 s), FC21B0005448_11230153319F1B (+441.7 s),
+  FC21B0006121_11235060728F1B (+405.0 s), FC21B0006628_11239091544F1B (-299.9 s)
+  (`<v3>/finalize/images_without_geometry.csv`). No other failure, no copy failure.
+  Run time: 20:35 to 00:24 (3 h 48 min wall); slices 5,596-13,698 s for 140-141 images; 74,378
+  slice-s x 8 workers = 531 worker-s per image (batches 537-5,170 s per 16 images: node load
+  varies a lot), about 165 worker-hours.
+- **Provenance** (finalize job 27134248, every parquet's metadata vs its sidecar): one value
+  each over all 1,120 files: code_commit `4db1e81`, kernel fingerprint
+  `f5cca1739d3d624a0bd0834584fb882ac4bf1534159fe10ac86e9204418ea98c`, metakernel sha256
+  `4b7b3217...`, the 10 kernels, pair icq0256 / grv221108 tpc, DSK/UNPRIORITIZED,
+  col0_minus_x from the phase table, time rule; no metadata/sidecar mismatch, no stray file.
+- **Orientation** (`<v3>/orientation_manifest.csv`): **1,097 PASS** (794 F1B, 163 F1C, 72 F1D,
+  68 F1F), 18 FLAGGED, 5 FAILED. All 23 non-PASS had the same status in v2 (FAILED: 4081, 4082,
+  4083, 4091 F1F and 5079 F1B; FLAGGED: 5954, 6468-6481, 6498-6500). Against v2 (1,094 PASS):
+  4 lost (no FC2 pointing), 7 gained (5078 FAILED -> PASS; 6482, 6495, 6496, 6497, 6501, 6706
+  FLAGGED -> PASS).
+- **Crater check** (job 27138610, `crater_check.py` on 40 PASS images drawn with seed 20261227
+  from the 1,011 PASS images not used in any earlier registration/crater/compare check; list
+  `<v3>/finalize/crater_images_40_seed20261227.txt`: 28 F1B, 9 C, 3 D): **PASS, 40/40
+  accepted, median 0.115 px, max 0.43 px** (FC21B0006526), peaks 0.68-0.93
+  (`outputs/grind_v3/crater40_seed20261227.json`, copy in `<v3>/finalize/`). Caveat as for
+  the gate: icq0256 is SPC from these images, so this shows self-consistency. Its JSON says
+  `licenses_grind: true` (crater_check.py writes that for every PASS), but it cannot license a
+  grind: its images are not the fixed `GATE_IMAGES`.
+- **Golden cubes** (job 27138622, `build_golden_from_geometry.py`, PASS images of the v3
+  manifest only, `--min-iof-cos 0`, otherwise the defaults of the v2 nocut cubes):
+  `/scratch/kaushim07/vesta_data/golden/survey_binned_icq0256_i<X>_e<X>_grv221108_v3_nocut.parquet`.
+
+  | region | file | bins v3 (v2 nocut) | pixels v3 (v2 nocut) | images v3 (v2) |
+  |---|---|---|---|---|
+  | i,e<50 | `survey_binned_icq0256_i50_e50_grv221108_v3_nocut.parquet` | 1,021 (1,017) | 373,625,842 (377,215,647) | 1,097 (1,094) |
+  | i,e<60 | `..._i60_e60_grv221108_v3_nocut.parquet` | 1,640 (1,627) | 565,277,933 (568,267,299) | 1,097 (1,094) |
+  | i,e<70 | `..._i70_e70_grv221108_v3_nocut.parquet` | 2,365 (2,351) | 727,917,980 (729,426,246) | 1,097 (1,094) |
+  | i,e<80 | `..._i80_e80_grv221108_v3_nocut.parquet` | 3,171 (3,157) | 841,571,218 (838,741,604) | 1,097 (1,094) |
+
+  Build metadata (`golden_build`, all four): git_commit `4db1e81`, script clean, input dir
+  `<v3>/survey`, orientation CSV `<v3>/orientation_manifest.csv` (sha256 `1f65ce00...`), status
+  PASS, 1,097 images, no missing images, bin 5 deg, min_count 10, triangle tol 0.1, silver
+  i,e < 80, finite positive I/F, no dark or Li cut; identical settings to the v2 nocut cubes.
+  Build 3 min 22 s (job 27138622). Summary `outputs/grind_v3/cube_summary.json` (copy in
+  `<v3>/finalize/`).
+- **Independent review** (Dec 28, fresh subagent, jobs 27138764/27138728/27138730; files in
+  `.tmp/review_v3/`, not tracked): re-derived from the products the counts (1,124 raw = slices;
+  1,120 paired files, nothing stray), identical provenance in all 1,120 files and the gate JSON,
+  no v2 file (1,120 own inodes, no size or byte match with v2), manifest = sidecars, the 40
+  crater images (all PASS, none in the rebuilt 86-image used list), the cube metadata
+  (image-id hash = the manifest's PASS ids), and rebuilt the i,e<50 cube with its own DuckDB
+  query from the 1,097 parquets: same 1,021 bins, same counts, mean I/F difference 0.0.
+  Findings on the code and docs (ungated-pilot gap only narrowed, engine-gate script on exit 2,
+  run-time figure, as-run script weaknesses) are fixed, or listed under "Registration gate" and
+  in `scripts/submit/grind_v3/README.md`.
+
+**SUPERSEDED by v3 (keep, do not use for new work; nothing was deleted or overwritten):**
+- Survey v2 geometry `geometry/gaskell_dsk256_110825_v2/survey/` (misregistered ~12 km, bug #1)
+  and its orientation recheck CSV. Two v2 orientation lists exist: `orientation_recheck_1eda8de.csv`
+  (1,124 rows, the one the v2 cubes used: 1,094 PASS / 24 FLAGGED / 6 FAILED) and a partial
+  `orientation_manifest.csv` (214 rows); only the first is the v2 image set.
+- Every v2 golden cube `golden/survey_binned_gaskell_dsk256_110825_*_v2*.parquet` (nocut,
+  cutA-D, cut0, licut, iqr provisional), and the compare cubes in `golden/compare_v2_grv/`
+  (a 50-image test, not a product).
+- Every fit on those cubes: all 64 rows of `results/hapke_case_regions.csv` (as of Dec 28 every row
+  is on a `_v2_nocut` or `_iqr_v2_provisional` cube), and the fixed parameters taken from them in
+  `scripts/extract/config/ratio_map_case1_floor_nocut.json`.
+- The ratio maps `ratio_maps/ratio_map_survey_gaskell_dsk256_110825_v2_*` (v2 geometry and v2
+  fits).
+- Longitudes are in the grv221108 IAU_VESTA frame now; v2 longitudes differ (other prime
+  meridian), so v2 and v3 maps cannot be compared cell by cell without conversion.
+
+## Survey v2: frame, version letters, ratio maps, pole check (Dec 2026) -- v2 SUPERSEDED by v3 (above)
 
 **Frame from `7238ebf` on (engine, branch `fix/geometry-grv221108`).** `IAU_VESTA` from
 `dawn_vesta_grv221108_v1.tpc` (the gravity team's pole/PM with rates and nutation; pole at
@@ -876,7 +970,7 @@ two letters (checked over the 1,094 PASS and all 1,124 raw Survey images).
 The older "F1B only" rule in the Survey/LAMO all-letter grind notes below predates the
 mirror bug (Jul 2026); it protected the committed F1B input set. Left as is.
 
-**Ratio maps** (`scripts/extract/build_ratio_map.py`, PR #29, run at `1a18c29`, job
+**Ratio maps (v2, SUPERSEDED by v3: v2 geometry and v2 fits)** (`scripts/extract/build_ratio_map.py`, PR #29, run at `1a18c29`, job
 27097191). Per-pixel I/F / Hapke(i, e, alpha) with the fixed Case 1 floor nocut parameters
 of `scripts/extract/config/ratio_map_case1_floor_nocut.json` (one set per region
 i,e < 50/60/70/80), golden-cube pixel selection (`pixel_filter_sql`, I/F > 0, no dark cut),
@@ -1085,9 +1179,23 @@ is now a gate.
   had orientation PASS. `code_commit` covers `src/`, `scripts/geometry/` and `kernels/`; a
   dirty tree gives `<commit>+dirty-<hash of the changes>`, so a dirty pilot licenses only the
   identical dirty tree (`GEOMETRY_CODE_COMMIT` still overrides it, unchecked).
-  The pilot exemption counts images per call: a grind split into calls of <= 10 is not
-  gated (known gap; `submit_engine_gate.sh` uses such batches for its pilot on purpose).
-  <= 10 images = pilot, allowed. ELLIPSOID is exempt.
+  **Ungated pilot** (narrowed Dec 28, branch `analysis/survey-grind-v3`; before, the count was per
+  call). `check_grind` counts the images in scope = this call's worklist + every
+  `*_geometry.parquet` already under its output directory (`registration_gate.images_in_scope`)
+  + the images earlier or concurrent ungated calls reserved in that directory's ledger
+  `.ungated_pilot_images` (taken under an exclusive `flock`; a filesystem without flock makes
+  an ungated pilot refuse, so run pilots on node-local disk). Ungated is allowed only for <= 10
+  images in scope, or when every image in scope is in the phase's fixed `PILOT_IMAGES` set
+  (Survey: the 20 engine-gate images, which `submit_engine_gate.sh` traces in two batches of
+  10; the script now stops on exit 2, so for HAMO/LAMO, which have no `PILOT_IMAGES` yet, an
+  engine gate of more than 10 images stops after the first batch). Closed: a grind split into
+  calls of <= 10 into one directory, in sequence or in parallel. **Still open:** (a) one new
+  output directory per call (each is its own <= 10-image product); (c) entry points that build
+  a `GeometryEngine` without `check_grind`: `run_geometry_lamo.py`, `run_geometry_fast.py`,
+  `run_geometry_110825*.py`, `run_geometry_hamo_allF1.py`, `run_geometry_hamo_110825.py`,
+  `pole_retrace.py`, `adhoc/process_user_roi_hamo.sh` (pre-existing; in DSK mode the engine's pair guard
+  still limits them to the registered grv221108 kernel set, but not to a gate). Fix for both:
+  move the gate into `GeometryEngine` itself. ELLIPSOID is exempt.
   Older parquets have no fingerprint, so they can be measured but cannot license a grind.
 - **Workflow:** (1) pilot: `run_geometry.py --image-list <the phase's gate images>
   --output-subdir <pilot dir>`; (2) `sbatch -J crater_<name> scripts/submit/submit_crater_check.sh
