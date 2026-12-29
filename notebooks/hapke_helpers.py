@@ -494,8 +494,9 @@ def phase_trend(case, wname, std_geom=(30.0, 0.0, 30.0), phase_range=(10, 80),
 WEIGHT_LABEL = {"floor": "Floor-weighted", "uniform": "Uniform",
                 "statistical": "Statistical", "robust_binned": "Robust (IQR)"}
 
-CASE_LABEL = {"case1": r"Case 1 ($B_0$, $h$ fixed)", "case2": r"Case 2 ($h$ free)",
-              "case3": r"Case 3 ($B_0$ free)",       "case4": r"Case 4 ($B_0$, $h$ free)"}
+CASE_LABEL = {"case1": r"Case 1 ($B_0$, $h$ fixed)",
+              "case2": r"Case 2 ($h$ free)",
+              "case3": r"Case 3 (all free)"}
 
 def plot_phase_trend(cases, weightings, figsize=None, savepath=None, title=None,
                      show_metrics=True, annot_x=None, legend_loc="upper right", **kw):
