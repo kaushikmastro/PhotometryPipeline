@@ -33,10 +33,16 @@ When the same field is printed more than once for one (case, weighting), the las
 printed value wins and any disagreement is reported.
 
 The CSV is a log: new rows are appended, and a row whose key (notebook, case,
-weighting, dark_cut) is already present is skipped unless ``--replace`` is given.
-Every notebook fits each case under several weightings, so the weighting is part of
-the key. The Markdown table next to the CSV is regenerated from the whole log on
-every run.
+weighting, dark_cut, geometry) is already present is skipped unless ``--replace`` is
+given. Every notebook fits each case under several weightings, so the weighting is part
+of the key. ``geometry`` is the geometry product the cube was built from, read from the
+cube file name (``_grv221108_v3_`` -> v3_grv221108, ``_v2_`` -> v2): the same notebook
+rerun on a regenerated cube gives new rows instead of being skipped as a duplicate. A
+notebook whose cube name says neither is not harvested. Rows logged before the column
+existed get it from their own cube name; nothing else in them changes. The Markdown
+next to the CSV is regenerated from the whole log on every run: one section per
+geometry (v3 first, v2 marked superseded), parameters at a fit limit flagged, and a
+v2-vs-v3 table of the floor-weighted fits.
 
 Usage (from the repo root, on a compute node):
     python scripts/analysis/extract_notebook_results.py \
@@ -57,10 +63,10 @@ from pathlib import Path
 
 import nbformat
 
-KEY = ("notebook", "case", "weighting", "dark_cut")
+KEY = ("notebook", "case", "weighting", "dark_cut", "geometry")
 
 COLUMNS = [
-    "notebook", "case", "weighting", "dark_cut",
+    "notebook", "case", "weighting", "dark_cut", "geometry",
     "region_i_max", "region_e_max", "cube",
     "n_images", "n_bins", "n_px",
     "fitted_parameters",
@@ -83,7 +89,7 @@ COLUMNS = [
 # Columns that say where a row came from, not what a fit gave. They are left out of
 # the "not printed" report.
 PROVENANCE = {
-    "notebook", "case", "weighting", "dark_cut", "fitted_parameters",
+    "notebook", "case", "weighting", "dark_cut", "geometry", "fitted_parameters",
     "B0_fitted", "h_fitted", "notebook_sha256", "notebook_commit", "harvested_utc",
 }
 
@@ -125,6 +131,24 @@ RE_RESULTS_ASSIGN = re.compile(
     r"results\[\(\s*[\"'](\w+)[\"']\s*,\s*[\"'](\w+)[\"']\s*\)\]\s*=(?!=)")
 RE_BUDGET_CALL = re.compile(
     r"residual_budget\(\s*[\"'](\w+)[\"']\s*,\s*[\"'](\w+)[\"']")
+
+# Geometry product a golden cube was built from, read from the cube's file name (first
+# match wins). v3_grv221108: the Survey regrind with the grv221108 kernel set (Dec 28 2026);
+# v2: the misregistered gaskell_dsk256_110825_v2 product (superseded, see CLAUDE.md).
+GEOMETRY_FROM_CUBE = [
+    (re.compile(r"_grv221108_v3_"), "v3_grv221108"),
+    (re.compile(r"_v2(?:_|\.parquet$)"), "v2"),
+]
+GEOMETRY_ORDER = {"v3_grv221108": 0, "v2": 1}  # Markdown order; anything else after
+SUPERSEDED_GEOMETRY = {"v2"}
+
+
+def geometry_from_cube(name: str) -> str:
+    """'v3_grv221108', 'v2', or '' if the cube name does not say."""
+    for pattern, label in GEOMETRY_FROM_CUBE:
+        if pattern.search(Path(name).name):
+            return label
+    return ""
 
 
 # --------------------------------------------------------------------------- parsing
@@ -404,6 +428,12 @@ def build_rows(paths: list[Path], dark_cut: str, cube_must_contain: str | None =
             rejected.append(f"{label}: cube {cube or '(none printed)'!r} does not contain "
                             f"{cube_must_contain!r}; not harvested")
             continue
+        geometry = geometry_from_cube(cube)
+        if not geometry:  # part of the key: never guessed
+            rejected.append(f"{label}: cube {cube or '(none printed)'!r} does not say which "
+                            "geometry product it was built from (v2, v3_grv221108); "
+                            "not harvested")
+            continue
         if not h.rows:
             warnings.append(f"{label}: no fit results found in the saved outputs")
         for (case, weighting), vals in sorted(h.rows.items()):
@@ -411,7 +441,7 @@ def build_rows(paths: list[Path], dark_cut: str, cube_must_contain: str | None =
             row.update(h.common)
             row.update(vals)
             row.update(notebook=label, case=case, weighting=weighting, dark_cut=dark_cut,
-                       notebook_sha256=sha, notebook_commit=notebook_commit(path),
+                       geometry=geometry, notebook_sha256=sha, notebook_commit=notebook_commit(path),
                        harvested_utc=now)
             out.append(row)
     return out, warnings, rejected
@@ -446,6 +476,23 @@ def read_csv(path: Path) -> tuple[list[dict], list[str]]:
         return list(reader), list(reader.fieldnames or [])
 
 
+def label_geometry(rows: list[dict]) -> tuple[int, list[str]]:
+    """Fill a blank ``geometry`` from the row's own cube name (rows logged before the
+    column existed). Only that field is touched. Returns (rows labelled, problems)."""
+    labelled, problems = 0, []
+    for r in rows:
+        if r.get("geometry"):
+            continue
+        g = geometry_from_cube(r.get("cube", ""))
+        if g:
+            r["geometry"] = g
+            labelled += 1
+        else:
+            problems.append(f"existing row {tuple(r.get(k, '') for k in KEY)}: cube "
+                            f"{r.get('cube', '')!r} gives no geometry; left blank")
+    return labelled, problems
+
+
 def write_csv(path: Path, rows: list[dict], extra_cols: list[str]) -> None:
     cols = COLUMNS + [c for c in extra_cols if c not in COLUMNS]
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -457,9 +504,14 @@ def write_csv(path: Path, rows: list[dict], extra_cols: list[str]) -> None:
     tmp.replace(path)
 
 
+def _at_limit(r: dict, p: str) -> bool:
+    return r.get(f"{p}_edge", "") == "True"
+
+
 def _pm(r: dict, p: str) -> str:
     v, e = r.get(p, ""), r.get(f"{p}_err", "")
-    return f"{v} ± {e}" if v and e else v
+    s = f"{v} ± {e}" if v and e else v
+    return f"{s} ⚠ at limit" if v and _at_limit(r, p) else s
 
 
 def _fixed_or_fitted(r: dict, p: str) -> str:
@@ -475,6 +527,23 @@ def _region(r: dict) -> str:
     return f"i<{i}, e<{e}" if i and e else ""
 
 
+# What the notebooks' cases fit, by the set of fitted parameters (from the printed tables).
+FREE_SET_LABEL = {
+    "w,g,theta_bar": "w, g, θ̄ (B0, h fixed)",
+    "w,g,theta_bar,h": "w, g, θ̄, h (B0 fixed)",
+    "w,g,theta_bar,B0,h": "all five free = Li et al. 2013 Case 4",
+}
+
+
+def _free(r: dict) -> str:
+    f = r.get("fitted_parameters", "")
+    return FREE_SET_LABEL.get(f, f)
+
+
+def _limits(r: dict) -> str:
+    return ", ".join(p for p in HAPKE_PARAMS if r.get(p) and _at_limit(r, p))
+
+
 def _table(rows: list[dict], spec: list[tuple[str, object]]) -> list[str]:
     head = [h for h, _ in spec]
     lines = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
@@ -484,15 +553,56 @@ def _table(rows: list[dict], spec: list[tuple[str, object]]) -> list[str]:
     return lines
 
 
+def _num(s: str) -> float | None:
+    try:
+        return float(s)
+    except (TypeError, ValueError):
+        return None
+
+
+def _change(old: dict, new: dict, field: str) -> str:
+    """'old → new (Δ ±x)' with the values as printed; Δ only when both are numbers."""
+    a, b = old.get(field, ""), new.get(field, "")
+    if not a and not b:
+        return ""
+    fa, fb = _num(a), _num(b)
+    d = f" (Δ {fb - fa:+.4g})" if fa is not None and fb is not None else ""
+    flag = lambda r: " ⚠" if r.get(field) and _at_limit(r, field) else ""  # noqa: E731
+    return f"{a or '—'}{flag(old)} → {b or '—'}{flag(new)}{d}"
+
+
+def old_vs_new(rows: list[dict], old: str = "v2", new: str = "v3_grv221108",
+               weighting: str = "floor") -> list[str]:
+    """One line per (region, case, dark cut) logged under both geometries."""
+    pick = lambda g: {(_region(r), r["case"], r["dark_cut"]): r  # noqa: E731
+                      for r in rows if r.get("geometry") == g and r["weighting"] == weighting}
+    a, b = pick(old), pick(new)
+    keys = sorted(set(a) & set(b))
+    if not keys:
+        return []
+    spec = [("region", lambda k: k[0]), ("case", lambda k: k[1]), ("dark cut", lambda k: k[2])]
+    fields = [("n_bins", "n_bins"), ("w", "w"), ("g", "g"), ("θ̄ (°)", "theta_bar"),
+              ("h", "h"), ("B0", "B0"), ("χ²ν", "chi2_nu"),
+              ("CV-RMSE % (budget)", "budget_cv_total_pct"),
+              ("floor (I/F)", "systematic_floor_iof")]
+    head = [h for h, _ in spec] + [h for h, _ in fields]
+    lines = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
+    for k in keys:
+        cells = [f(k) for _, f in spec] + [_change(a[k], b[k], f) for _, f in fields]
+        lines.append("| " + " | ".join(c.replace("|", "\\|") for c in cells) + " |")
+    return lines
+
+
 def write_markdown(path: Path, rows: list[dict], csv_name: str) -> None:
     ident = [("notebook", lambda r: Path(r["notebook"]).name), ("region", _region),
              ("dark cut", "dark_cut"), ("case", "case"), ("weighting", "weighting")]
     params = ident + [
-        ("cube", "cube"), ("n_bins", "n_bins"), ("w", lambda r: _pm(r, "w")),
-        ("g", lambda r: _pm(r, "g")), ("θ̄ (°)", lambda r: _pm(r, "theta_bar")),
+        ("free parameters", _free), ("cube", "cube"), ("n_bins", "n_bins"),
+        ("w", lambda r: _pm(r, "w")), ("g", lambda r: _pm(r, "g")),
+        ("θ̄ (°)", lambda r: _pm(r, "theta_bar")),
         ("B0", lambda r: _fixed_or_fitted(r, "B0")),
         ("h", lambda r: _fixed_or_fitted(r, "h")),
-        ("χ²ν", "chi2_nu"), ("converged", "converged"),
+        ("χ²ν", "chi2_nu"), ("converged", "converged"), ("at limit", _limits),
     ]
     quality = ident + [
         ("CV-RMSE %", "cv_rmse_pct"), ("budget: CV-RMSE %", "budget_cv_total_pct"),
@@ -507,6 +617,9 @@ def write_markdown(path: Path, rows: list[dict], csv_name: str) -> None:
     ]
     rows = sorted(rows, key=lambda r: (r.get("dark_cut", ""), r.get("notebook", ""),
                                        r.get("case", ""), r.get("weighting", "")))
+    geoms = sorted({r.get("geometry", "") for r in rows},
+                   key=lambda g: (GEOMETRY_ORDER.get(g, len(GEOMETRY_ORDER)), g))
+    limited = [r for r in rows if _limits(r)]
     text = [
         "# Hapke fit results by region",
         "",
@@ -518,15 +631,52 @@ def write_markdown(path: Path, rows: list[dict], csv_name: str) -> None:
         "The CSV also has slopes, bias, BIC, the full CV budget and provenance",
         "(notebook sha256 and commit, Hapke module path, cube path).",
         "",
-        "## Fit parameters",
+        "Geometry = the product the golden cube was built from (from the cube file name):",
+        "`v3_grv221108` is the current Survey geometry; `v2` is superseded (misregistered",
+        "by ~12 km, see CLAUDE.md \"Survey v3\") and kept for comparison only.",
         "",
-        *_table(rows, params),
+        "Cases (by the fitted parameters): case1 fits w, g, θ̄ with B0, h fixed; case2 also",
+        "fits h; case3 fits all five (w, g, θ̄, B0, h), i.e. Li et al. (2013) Case 4.",
         "",
-        "## Fit quality, systematic floor and residual budget",
-        "",
-        *_table(rows, quality),
+        "**⚠ at limit**: the fitter reports the parameter on a bound (`*_edge` True); its",
+        "error is then not defined (blank or NaN). The bounds applied are",
+        "`HapkeModel.parameter_bounds()` (as of 2026-12-29: w 0-1, g -1-1, θ̄ 0-60°,",
+        "B0 0-2, h 0.001-1); the notebooks' `bounds_case*` only draw the 100 start points",
+        "of `run_multistart`, and starts outside the model bounds are clipped into them.",
+        f"Rows with a parameter at a limit: {len(limited)}"
+        + (": " + "; ".join(f"{r.get('geometry', '')} {_region(r)} {r['case']} "
+                            f"{r['weighting']} ({_limits(r)})" for r in limited)
+           if limited else "") + ".",
         "",
     ]
+    for g in geoms:
+        sub = [r for r in rows if r.get("geometry", "") == g]
+        state = ("superseded, do not use" if g in SUPERSEDED_GEOMETRY
+                 else "current" if g == "v3_grv221108" else "unlabelled")
+        text += [
+            f"## Geometry {g or '(blank)'}: {state}",
+            "",
+            "### Fit parameters",
+            "",
+            *_table(sub, params),
+            "",
+            "### Fit quality, systematic floor and residual budget",
+            "",
+            *_table(sub, quality),
+            "",
+        ]
+    comparison = old_vs_new(rows)
+    if comparison:
+        text += [
+            "## v2 vs v3_grv221108, floor weighting",
+            "",
+            "Rows of the same region, case and dark cut under both geometries. The v2 rows",
+            "come from earlier runs of the same notebook files (`notebook_commit`,",
+            "`notebook_sha256` in the CSV). Values as printed; Δ = v3 − v2; ⚠ = at a limit.",
+            "",
+            *comparison,
+            "",
+        ]
     path.write_text("\n".join(text))
 
 
@@ -571,6 +721,11 @@ def main(argv: list[str] | None = None) -> int:
     new, warnings, rejected = build_rows(args.notebooks, args.dark_cut,
                                          args.cube_must_contain)
     existing, existing_cols = read_csv(args.output)
+    labelled, problems = label_geometry(existing)
+    warnings += problems
+    if labelled:
+        print(f"{args.output}: geometry labelled from the cube name on {labelled} existing "
+              "rows (no other value changed)")
     merged, added, skipped, replaced = merge(existing, new, args.replace)
     write_csv(args.output, merged, existing_cols)
     md = args.markdown or args.output.with_suffix(".md")

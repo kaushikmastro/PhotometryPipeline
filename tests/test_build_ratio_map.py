@@ -451,10 +451,11 @@ def test_image_id_column_must_match_file(tmp_path) -> None:
 
 
 def test_default_config_matches_results_log() -> None:
-    """The committed parameters are the case1/floor/nocut rows of the results log."""
+    """The committed parameters are the case1/floor/nocut rows of the results log, on the
+    geometry the config says they were fitted on (v2; superseded by v3, see CLAUDE.md)."""
     log = pd.read_csv(PROJECT_ROOT / "results" / "hapke_case_regions.csv", dtype=str)
     rows = log[(log["case"] == "case1") & (log["weighting"] == "floor")
-               & (log["dark_cut"] == "nocut")]
+               & (log["dark_cut"] == "nocut") & (log["geometry"] == "v2")]
     assert len(rows) == 4
     for r in REGIONS:
         row = rows[rows["cube"] == r.golden_cube]

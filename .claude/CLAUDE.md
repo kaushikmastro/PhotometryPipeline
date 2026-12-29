@@ -376,7 +376,7 @@ The `iof > 0.01` pre-filter (Config A of `scripts/utils/run_prelim_physfilter.py
 
 Without the shadow filter (full data): fRMS=24.975%, theta_bar=3.592°, w=0.3806 (from `prelim_physfilter_25799987.out`, Config B, 949 bins).
 
-**Results log:** fit results harvested from executed notebooks live in `results/hapke_case_regions.csv` (**all rows to Dec 28 are on v2 cubes: superseded**, see "Survey v3") (one row per notebook × case × weighting × dark_cut; `.md` beside it is regenerated, don't edit), values copied verbatim from saved outputs, blank = not printed.
+**Results log:** fit results harvested from executed notebooks live in `results/hapke_case_regions.csv` (column `geometry`: **`v3_grv221108` = current, `v2` = superseded**, see "Survey v3" and "Fits on v3") (one row per notebook × case × weighting × dark_cut × geometry; `.md` beside it is regenerated, don't edit), values copied verbatim from saved outputs, blank = not printed.
 Append a new run (read-only on the notebook, on a compute node): `python scripts/analysis/extract_notebook_results.py --notebooks <nb.ipynb ...> --dark-cut <label> --cube-must-contain <cube-name-part, e.g. _nocut> --output results/hapke_case_regions.csv` (existing keys are skipped; `--replace` overwrites; notebooks whose printed cube doesn't match are refused, so a stale run can't be logged under the wrong dark_cut).
 
 ## Data Sources
@@ -858,7 +858,7 @@ f_solar: 892.0 W/m²
 main `4db1e81` (PR #32 merged) with the fixed kernel set `kernels/dawn_vesta_grv221108_v1.tm`
 (DSK icq0256 + `dawn_vesta_grv221108_v1.tpc`, FC2 CK pointing, ISIS time; frame as in "Frame
 from `7238ebf` on" below), DSK/UNPRIORITIZED, column direction from the phase table
-(col0_minus_x). No fit was run (fits: the user's notebooks).
+(col0_minus_x). No fit was run here; the user's notebook fits on v3 are below ("Fits on v3").
 
 - **Gate** (job 27131774, `submit_engine_gate.sh` on the 20 engine-gate images, commit
   `4db1e81`): crater gate 5/5, median 0.12 px, max 0.34 px; check_registration 20 images,
@@ -923,6 +923,61 @@ from `7238ebf` on" below), DSK/UNPRIORITIZED, column direction from the phase ta
   run-time figure, as-run script weaknesses) are fixed, or listed under "Registration gate" and
   in `scripts/submit/grind_v3/README.md`.
 
+**Fits on v3 (Dec 29, the user's notebooks; harvested, audited and independently refit).**
+`notebooks/hapke_region_{50,60,70,80}.ipynb` at `5e794c3`/`84df26b`, cubes `..._grv221108_v3_nocut`,
+3 cases x 4 weightings (statistical, robust_binned, uniform, floor) = 48 rows, `geometry =
+v3_grv221108` in `results/hapke_case_regions.csv` (112 rows: 48 v3 + the 64 v2, now labelled
+`v2`, values unchanged). case1 fits w, g, theta_bar (B0 1.03, h 0.04 fixed); case2 also h;
+**case3 fits all five = Li et al. (2013) Case 4** (the helpers' `CASE_LABEL`/`fitting_cases`
+call it "B0 free"; unused/overridden, see audit). Floor weighting, as printed:
+
+| region | case | n_bins | w | g | theta_bar (deg) | h | B0 | chi2_nu | CV-RMSE % | floor (I/F) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| i,e<50 | 1 | 1021 | 0.545006 ± 0.001720 | -0.276429 ± 0.001459 | 24.880 ± 0.428 | (0.04) | (1.03) | 1.021 | 3.229 | 0.00545 |
+| i,e<50 | 2 | 1021 | 0.532832 ± 0.010926 | -0.242163 ± 0.013002 | 25.884 ± 0.404 | 0.0978 ± 0.0396 | (1.03) | 1.037 | 3.127 | 0.00524 |
+| i,e<50 | 3 | 1021 | 0.484403 ± 0.049027 | -0.155392 ± 0.046059 | 27.896 ± 0.617 | 0.1864 ± 0.0692 | **2.000 (at limit)** | 1.006 | 3.055 | 0.00520 |
+| i,e<60 | 1 | 1640 | 0.542152 ± 0.001333 | -0.276178 ± 0.001185 | 23.483 ± 0.279 | (0.04) | (1.03) | 1.008 | 3.917 | 0.00604 |
+| i,e<60 | 2 | 1640 | 0.530014 ± 0.012584 | -0.245087 ± 0.016887 | 24.204 ± 0.319 | 0.0924 ± 0.0468 | (1.03) | 1.016 | 3.831 | 0.00589 |
+| i,e<60 | 3 | 1640 | 0.508207 ± 0.024831 | -0.194289 ± 0.029657 | 25.342 ± 0.426 | 0.1336 ± 0.0506 | 1.568 ± 0.281 | 0.994 | 3.779 | 0.00587 |
+| i,e<70 | 1 | 2365 | 0.540439 ± 0.001036 | -0.276993 ± 0.000925 | 23.181 ± 0.193 | (0.04) | (1.03) | 1.009 | 4.163 | 0.00589 |
+| i,e<70 | 2 | 2365 | 0.527447 ± 0.011505 | -0.247288 ± 0.015616 | 23.721 ± 0.254 | 0.0915 ± 0.0427 | (1.03) | 1.015 | 4.080 | 0.00575 |
+| i,e<70 | 3 | 2365 | 0.510251 ± 0.018475 | -0.208874 ± 0.022931 | 24.409 ± 0.318 | 0.1204 ± 0.0419 | 1.459 ± 0.177 | 0.996 | 4.036 | 0.00574 |
+| i,e<80 | 1 | 3171 | 0.535336 ± 0.000874 | -0.281377 ± 0.000785 | 22.591 ± 0.155 | (0.04) | (1.03) | 1.006 | 4.723 | 0.00611 |
+| i,e<80 | 2 | 3171 | 0.522614 ± 0.011512 | -0.254704 ± 0.016279 | 22.983 ± 0.238 | 0.0863 ± 0.0418 | (1.03) | 1.010 | 4.671 | 0.00603 |
+| i,e<80 | 3 | 3171 | 0.518047 ± 0.011979 | -0.241989 ± 0.016561 | 23.171 ± 0.240 | 0.0890 ± 0.0368 | 1.217 ± 0.047 | 0.994 | 4.658 | 0.00606 |
+
+(CV-RMSE = `budget_cv_total_pct`. Full precision, all weightings, the v2 rows and a v2 vs v3
+table: `results/hapke_case_regions.md`.)
+- **At a limit:** only region 50 case3, floor and uniform: B0 = 2.000000, the upper bound of
+  `HapkeModel.parameter_bounds()` (B0 0-2; w 0-1, g -1..1, theta_bar 0-60, h 0.001-1). The
+  notebooks' `bounds_case*` (B0 0.1-2.5 etc.) only draw the 100 start points; the fitter clips
+  starts into the model bounds. Fitted g and h may lie outside the start box (region 50
+  case3 g -0.155, h 0.186; region 60 case3 g -0.194), not at a limit.
+- **Independent refit** (`scripts/analysis/refit_hapke_regions.py`, main's `src/` only, no
+  helpers; jobs 27154054-56, 27154068; `results/hapke_case_regions_v3_refit_validation.csv`,
+  876 rows, never overwrites notebook values; run with `scripts/submit/submit_refit_hapke_regions.sh`):
+  all 48 fits reproduce. Largest parameter difference 0.0006 sigma (none > 0.1 sigma); every
+  printed error, chi2_nu, cost, CV-RMSE, fRMS and floor within half a unit of the last printed
+  digit (the largest at 0.498 of a unit: rounding); same limit flags. Notebook CV-RMSE exists only
+  for case1 and the floor fits, so the others are not compared. Region 80's first job (27154057)
+  hung > 5 min reading the cube on /scratch (Lustre); the rerun (27154068) staged the cube to
+  node-local disk (both sha256 printed and equal; the tracked submit script now compares them).
+- **Audit** (`results/hapke_case_regions_v3_audit.md`, cell numbers there). No printed fit
+  value is wrong. Known defects in the notebooks' text/plots: cell 4 plot title says "< 80°" in
+  all four; the "(metrics table: 7.7385%)" text is an old constant; the case1 "Observed vs
+  Predicted" plot shows the statistical fit, the case2/case3 ones the last random start (the
+  fitter restores the model's parameters); the case3 phase-curve figure prints "(fixed: h =
+  0.054)" from the helpers' `fitting_cases` next to the fitted h; the case2/case3 loops first fit "floor" with the
+  previous case's floor (stale `results_df` displays right after each loop; the floor cell
+  refits, and nothing later uses the stale fit); region 60's case3 section has no execution
+  counts (outputs consistent with the refit). Regions 60/70 lack the case1 phase-trend and
+  param-correlation cells. `hapke.py` comes from `.tmp/hapke_wt` (13a2955): the whole
+  `src/photometry` there is identical to main.
+- Harvester: `geometry` column (from the cube name: `_grv221108_v3_` -> `v3_grv221108`, `_v2_`/
+  `_v2.parquet` -> `v2`) is part of the row key; a cube with neither is refused; old rows are
+  labelled from their own cube name. The `.md` lists v3 first, v2 as superseded, flags every
+  parameter at a limit, and ends with a v2 vs v3 floor table (facts only).
+
 **SUPERSEDED by v3 (keep, do not use for new work; nothing was deleted or overwritten):**
 - Survey v2 geometry `geometry/gaskell_dsk256_110825_v2/survey/` (misregistered ~12 km, bug #1)
   and its orientation recheck CSV. Two v2 orientation lists exist: `orientation_recheck_1eda8de.csv`
@@ -931,8 +986,8 @@ from `7238ebf` on" below), DSK/UNPRIORITIZED, column direction from the phase ta
 - Every v2 golden cube `golden/survey_binned_gaskell_dsk256_110825_*_v2*.parquet` (nocut,
   cutA-D, cut0, licut, iqr provisional), and the compare cubes in `golden/compare_v2_grv/`
   (a 50-image test, not a product).
-- Every fit on those cubes: all 64 rows of `results/hapke_case_regions.csv` (as of Dec 28 every row
-  is on a `_v2_nocut` or `_iqr_v2_provisional` cube), and the fixed parameters taken from them in
+- Every fit on those cubes: the 64 rows of `results/hapke_case_regions.csv` with `geometry = v2` (on
+  `_v2_nocut` or `_iqr_v2_provisional` cubes; the 48 `v3_grv221108` rows of Dec 29 replace them), and the fixed parameters taken from them in
   `scripts/extract/config/ratio_map_case1_floor_nocut.json`.
 - The ratio maps `ratio_maps/ratio_map_survey_gaskell_dsk256_110825_v2_*` (v2 geometry and v2
   fits).
