@@ -62,7 +62,7 @@ regions and reproduces all of them).
   The case3 plot cell also runs before the case3 floor cell.
 - `CASE_LABEL` in `notebooks/hapke_helpers.py` calls case3 "B0 free" and has a "case4 (B0, h
   free)"; the notebooks' case3 fits all five (w, g, theta_bar, h, B0), i.e. Li et al. (2013)
-  Case 4. `CASE_LABEL` is not used by any helper, so no plot shows it.
+  disk-resolved Case 3 (their Table 2; their Table 3 cases are disk-integrated). `CASE_LABEL` is not used by any helper, so no plot shows it.
 - `fitting_cases["case3"] = {"h": 0.054}` in the helpers marks h fixed for case3, but every
   helper calls `m.parameters.update(res.fitted_parameters)` afterwards, which puts the fitted
   h (and B0) back. The diagnostics are therefore for the fitted values (confirmed: the refit's
