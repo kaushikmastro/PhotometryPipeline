@@ -392,6 +392,16 @@ KNOWN_SHAPE_POLE_PAIRS: dict[str, dict[str, str]] = {
         "pck": "dawn_vesta_grv221108_v1.tpc",
         "pck_sha256": "bb17489f6d933124b502a3a9a5e3491a0d94ab34bb06a7addfa760bd8c681278",
     },
+    "cc48d28208a4b405687b8ee921749d9392d8c93da8d2eb6c19aa2226666c17d6": {   # shape-resolution test, Dec 29 2026
+        "dsk": "dawn_vesta_grv_icq0512_v1.bds",
+        "pck": "dawn_vesta_grv221108_v1.tpc",
+        "pck_sha256": "bb17489f6d933124b502a3a9a5e3491a0d94ab34bb06a7addfa760bd8c681278",
+    },
+    "d5a8fecbfaacda6c4e036356889f80a391b6074ee730dc240842f97c3e0a342a": {   # shape-resolution test, Dec 29 2026
+        "dsk": "dawn_vesta_grv_icq1024_v1.bds",
+        "pck": "dawn_vesta_grv221108_v1.tpc",
+        "pck_sha256": "bb17489f6d933124b502a3a9a5e3491a0d94ab34bb06a7addfa760bd8c681278",
+    },
 }
 
 # Kernel-pool variables that set the IAU_VESTA orientation (SPICE PCK required reading).
