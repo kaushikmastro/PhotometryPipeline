@@ -218,3 +218,24 @@ def test_residual_rows_and_no_overwrite(region, tmp_path):
     li.write_new(tmp_path / "a.csv", out["direct"])
     with pytest.raises(FileExistsError):
         li.write_new(tmp_path / "a.csv", out["direct"])
+
+
+# ------------------------------------------------------------------ committed results
+
+RESULTS = _SCRIPTS.parents[1] / "results"
+
+
+def test_committed_results_are_consistent():
+    """The .md is what report() makes of the committed CSVs; theta_bar, weights, floor and
+    Li's parameters in them are what the brief asked for."""
+    assert (RESULTS / "li2013_comparison.md").read_text() == li.report(RESULTS)
+    t = pd.read_csv(RESULTS / li.OUTPUTS["fixed_theta"])
+    assert len(t) == 4 * 2 * 11 and t.at_limit.isna().all()
+    for _, s in t.groupby(["region", "weighting"]):
+        assert s.weights_sha256.nunique() == 1
+        assert s.systematic_floor_iof.nunique() == (s.weighting.iloc[0] == "floor")
+        assert tuple(s[s.theta_mode == "fixed"].theta_bar) == li.THETA_PROFILE
+    d = pd.read_csv(RESULTS / li.OUTPUTS["direct"])
+    for case, s in d.groupby("model"):
+        assert (s[list(KEYS)].to_numpy() == np.array(TABLE2[case][:5])).all()
+    assert (d.rule_scale_within_5pct == ((d.scale - 1).abs() <= 0.05)).all()
