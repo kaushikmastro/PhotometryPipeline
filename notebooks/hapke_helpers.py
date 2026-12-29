@@ -63,10 +63,9 @@ results = globals().get("results", {})
 starts  = globals().get("starts", {})
 
 fitting_cases = {
-    "case1": {"B0": 1.03, "h": 0.04},
-    "case2": {"B0": 1.03},
-    "case3": {"h": 0.054},
-    "case4": {},
+    "case1": {"B0": 1.03, "h": 0.04},   # B0, h fixed
+    "case2": {"B0": 1.03},              # h free
+    "case3": {},                        # all free
 }
 
 
