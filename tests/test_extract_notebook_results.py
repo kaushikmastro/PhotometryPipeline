@@ -85,13 +85,13 @@ def _stream(text: str):
     return new_output("stream", name="stdout", text=text)
 
 
-def _notebook(path: Path) -> Path:
+def _notebook(path: Path, cube: str = CUBE) -> Path:
     nb = new_notebook()
     nb.cells = [
         new_code_cell("print(hk.__file__)",
                       outputs=[_stream("/src/photometry/models/hapke.py\n")]),
         new_code_cell("print(parquet_path_binned_survey)",
-                      outputs=[_stream(f"{CUBE}\nTrue\n")]),
+                      outputs=[_stream(f"{cube}\nTrue\n")]),
         new_code_cell("display(df)", outputs=[_plain("   a  b\n0  1  2\n\n"
                                                      "[1627 rows x 13 columns]")]),
         new_code_cell("display(results_df(results))", outputs=[_plain(RESULTS_MULTI)]),
@@ -328,3 +328,98 @@ def test_phase_trend_frms_is_harvested(tmp_path: Path):
     # its rounded red_chi2 must not replace results_df's value
     assert rows["case3"]["chi2_nu"] == "1.027954"
     assert rows["case1"]["frms_pct"] == ""
+
+
+CUBE_V3 = "/data/golden/survey_binned_icq0256_i60_e60_grv221108_v3_nocut.parquet"
+
+
+def test_geometry_is_read_from_the_cube_name():
+    assert enr.geometry_from_cube(CUBE) == "v2"
+    assert enr.geometry_from_cube(CUBE_V3) == "v3_grv221108"
+    assert enr.geometry_from_cube(
+        "survey_binned_gaskell_dsk256_110825_i50_e50_v2_nocut.parquet") == "v2"
+    assert enr.geometry_from_cube("survey_binned_x_i50_e50_nocut.parquet") == ""
+    assert enr.geometry_from_cube("survey_v20_i50_e50.parquet") == ""   # not "_v2_"
+
+
+def test_v2_and_v3_rows_of_the_same_fit_are_both_kept(tmp_path: Path):
+    """The same notebook, rerun on the regenerated (v3) cube, prints the same table: both
+    runs must stay in the log as separate rows, not be skipped as duplicates."""
+    out = tmp_path / "res.csv"
+    nb = tmp_path / "hapke_region_60.ipynb"
+    v2 = _run(_notebook(nb), out)
+    assert {r["geometry"] for r in v2} == {"v2"} and len(v2) == 3
+    both = _run(_notebook(nb, CUBE_V3), out)
+    assert len(both) == 6
+    by = {(r["geometry"], r["weighting"]): r for r in both}
+    assert set(by) == {(g, w) for g in ("v2", "v3_grv221108")
+                       for w in ("floor", "statistical", "uniform")}
+    for w in ("floor", "statistical", "uniform"):   # same printed values, different cube
+        a, b = by[("v2", w)], by[("v3_grv221108", w)]
+        assert (a["w"], a["chi2_nu"]) == (b["w"], b["chi2_nu"])
+        assert (a["cube"], b["cube"]) == (Path(CUBE).name, Path(CUBE_V3).name)
+    assert len(_run(nb, out)) == 6                    # rerun of v3: still deduplicated
+    md = out.with_suffix(".md").read_text()
+    assert md.index("## Geometry v3_grv221108: current") < md.index(
+        "## Geometry v2: superseded")
+    assert "## v2 vs v3_grv221108, floor weighting" in md
+    assert "0.523913 → 0.523913 (Δ +0)" in md
+
+
+def test_existing_rows_without_geometry_are_labelled_from_their_cube(tmp_path: Path):
+    out = tmp_path / "res.csv"
+    nb = tmp_path / "hapke_region_60.ipynb"
+    old = _run(_notebook(nb), out)
+    cols = [c for c in old[0] if c != "geometry"]      # a log written before the column
+    with out.open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(old)
+    after = _run(_notebook(nb, CUBE_V3), out)
+    kept = [r for r in after if r["geometry"] == "v2"]
+    assert len(kept) == 3 and len(after) == 6
+    for a, b in zip(old, kept, strict=True):          # nothing but the label changed
+        assert {k: v for k, v in a.items() if k != "geometry"} == {
+            k: v for k, v in b.items() if k != "geometry"}
+
+
+def test_cube_without_geometry_label_is_not_harvested(tmp_path: Path):
+    out = tmp_path / "res.csv"
+    nb = _notebook(tmp_path / "hapke_region_60.ipynb",
+                   "/data/golden/survey_binned_x_i60_e60_nocut.parquet")
+    assert enr.main(["--notebooks", str(nb), "--dark-cut", "nocut",
+                     "--output", str(out)]) == 1
+    assert _read(out) == []
+
+
+# Case 3 with B0 on its bound: value printed, error NaN, edge True
+RESULTS_EDGE = """\
+                         cost  red_chi2  nfev  converged         w     w_err  w_edge  \\
+case  weighting                                                                        
+case3 floor      5.032051e+02  0.990561    15       True  0.484400  0.049029   False   
+
+                    g     g_err  g_edge  theta_bar  theta_bar_err  theta_bar_edge  \\
+case  weighting                                                                     
+case3 floor -0.155392  0.046060   False  27.895682       0.616669           False   
+
+                        h     h_err h_edge        B0    B0_err B0_edge  
+case  weighting                                                          
+case3 floor      0.186393  0.069158  False  2.000000       NaN    True  
+"""
+
+
+def test_parameter_at_a_limit_is_flagged(tmp_path: Path):
+    nb = new_notebook()
+    nb.cells = [
+        new_code_cell("print(p)", outputs=[_stream(f"{CUBE_V3}\n")]),
+        new_code_cell("display(results_df(results))", outputs=[_plain(RESULTS_EDGE)]),
+    ]
+    path = tmp_path / "hapke_region_50.ipynb"
+    nbformat.write(nb, str(path))
+    (row,) = _run(path, tmp_path / "res.csv", "nocut")
+    assert (row["B0"], row["B0_err"], row["B0_edge"]) == ("2.000000", "NaN", "True")
+    assert row["geometry"] == "v3_grv221108"
+    md = (tmp_path / "res.md").read_text()
+    assert "2.000000 ± NaN ⚠ at limit" in md
+    assert "Rows with a parameter at a limit: 1: v3_grv221108 i<60, e<60 case3 floor (B0)" in md
+    assert "all five free = Li et al. 2013 Case 4" in md
