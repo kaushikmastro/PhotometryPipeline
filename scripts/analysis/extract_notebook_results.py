@@ -531,7 +531,7 @@ def _region(r: dict) -> str:
 FREE_SET_LABEL = {
     "w,g,theta_bar": "w, g, θ̄ (B0, h fixed)",
     "w,g,theta_bar,h": "w, g, θ̄, h (B0 fixed)",
-    "w,g,theta_bar,B0,h": "all five free = Li et al. 2013 Case 4",
+    "w,g,theta_bar,B0,h": "all five free = Li et al. 2013 disk-resolved Case 3 (Table 2)",
 }
 
 
@@ -636,7 +636,8 @@ def write_markdown(path: Path, rows: list[dict], csv_name: str) -> None:
         "by ~12 km, see CLAUDE.md \"Survey v3\") and kept for comparison only.",
         "",
         "Cases (by the fitted parameters): case1 fits w, g, θ̄ with B0, h fixed; case2 also",
-        "fits h; case3 fits all five (w, g, θ̄, B0, h), i.e. Li et al. (2013) Case 4.",
+        "fits h; case3 fits all five (w, g, θ̄, B0, h), i.e. Li et al. (2013) disk-resolved Case 3",
+        "(their Table 2; the four cases of their Table 3 are disk-integrated fits).",
         "",
         "**⚠ at limit**: the fitter reports the parameter on a bound (`*_edge` True); its",
         "error is then not defined (blank or NaN). The bounds applied are",

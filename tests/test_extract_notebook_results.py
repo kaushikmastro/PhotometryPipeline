@@ -422,4 +422,4 @@ def test_parameter_at_a_limit_is_flagged(tmp_path: Path):
     md = (tmp_path / "res.md").read_text()
     assert "2.000000 ± NaN ⚠ at limit" in md
     assert "Rows with a parameter at a limit: 1: v3_grv221108 i<60, e<60 case3 floor (B0)" in md
-    assert "all five free = Li et al. 2013 Case 4" in md
+    assert "all five free = Li et al. 2013 disk-resolved Case 3 (Table 2)" in md

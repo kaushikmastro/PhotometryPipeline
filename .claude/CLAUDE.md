@@ -928,7 +928,8 @@ from `7238ebf` on" below), DSK/UNPRIORITIZED, column direction from the phase ta
 3 cases x 4 weightings (statistical, robust_binned, uniform, floor) = 48 rows, `geometry =
 v3_grv221108` in `results/hapke_case_regions.csv` (112 rows: 48 v3 + the 64 v2, now labelled
 `v2`, values unchanged). case1 fits w, g, theta_bar (B0 1.03, h 0.04 fixed); case2 also h;
-**case3 fits all five = Li et al. (2013) Case 4** (the helpers' `CASE_LABEL`/`fitting_cases`
+**case3 fits all five = Li et al. (2013) disk-resolved Case 3 (their Table 2; the four cases of
+their Table 3 are their disk-integrated fits)** (the helpers' `CASE_LABEL`/`fitting_cases`
 call it "B0 free"; unused/overridden, see audit). Floor weighting, as printed:
 
 | region | case | n_bins | w | g | theta_bar (deg) | h | B0 | chi2_nu | CV-RMSE % | floor (I/F) |
