@@ -23,7 +23,9 @@ TEST B, no fit: I/F predicted with LI2013 (their Table 2, clear filter).
   "isotropic" is the prediction with their model; "hapke2002" (this pipeline's default) is a
   sensitivity row only.
   Scale factor (fixed in advance): the one s that minimises sum((obs - s pred)^2) over bins,
-  unweighted like Li's fits. Rule: the radiometry agrees if |s - 1| <= 0.05.
+  unweighted like Li's fits. Rule: the radiometry agrees if |s - 1| <= 0.05. scale_pix and
+  scale_stat (same formula, squared residuals weighted by n_pixels and by n_pixels/std^2) were
+  added after the review as information; the rule does not use them.
 
 Ratios are observed/model per bin; group means are the mean of the per-bin ratios, unweighted
 and weighted by n_pixels. Angle groups are lower-edge inclusive.
@@ -123,8 +125,9 @@ def ratio_stats(ratio, n) -> dict:
             "ratio_std_pix": float(np.sqrt(np.sum(n * (ratio - mw) ** 2) / n.sum()))}
 
 
-def best_scale(obs, pred) -> float:
-    return float(np.sum(obs * pred) / np.sum(pred ** 2))
+def best_scale(obs, pred, w=1.0) -> float:
+    """s minimising sum(w (obs - s pred)^2)."""
+    return float(np.sum(w * obs * pred) / np.sum(w * pred ** 2))
 
 
 def angle_groups(ratio, n, inc, emi, pha) -> list[dict]:
@@ -156,14 +159,15 @@ def li_predict(geom, case: str, h_function: str) -> np.ndarray:
     return m._reflectance_numpy(geom)
 
 
-def direct_row(obs, pred, n, inc_deg) -> dict:
+def direct_row(obs, pred, n, std, inc_deg) -> dict:
     s = best_scale(obs, pred)
     a, b = metrics(obs, pred, inc_deg), metrics(obs, s * pred, inc_deg)
     return dict(ratio_stats(obs / pred, n),
                 cv_rmse_pct=a["cv_rmse_pct"], frms_pct=a["frms_pct"],
                 scale=s, cv_rmse_scaled_pct=b["cv_rmse_pct"], frms_scaled_pct=b["frms_pct"],
                 cv_trend_scaled_pct=b["cv_trend_pct"], cv_other_scaled_pct=b["cv_other_pct"],
-                rule_scale_within_5pct=bool(abs(s - 1.0) <= RULE_TOL))
+                rule_scale_within_5pct=bool(abs(s - 1.0) <= RULE_TOL),
+                scale_pix=best_scale(obs, pred, n), scale_stat=best_scale(obs, pred, n / std ** 2))
 
 
 # ---------------------------------------------------------------- one region
@@ -186,7 +190,9 @@ def run_region(region: int, cube: str, nb_rows: dict, workers: int, common: dict
     df = pd.read_parquet(cube)
     geom, obs = rr._G["geom"], rr._G["obs"]
     n = df["n_pixels"].to_numpy()
-    inc, emi, pha = (np.rad2deg(a) for a in (geom.incidence, geom.emission, geom.phase))
+    inc = np.rad2deg(geom.incidence)        # CV_trend / CV_other: as hapke_helpers does it
+    # Angle groups: the cube's own degrees (deg -> rad -> deg moves 60 to 59.99...).
+    ang = [df[c].to_numpy() for c in ("mean_incidence", "mean_emission", "mean_phase")]
     fits, control = [], []
     with ProcessPoolExecutor(max_workers=workers, initializer=_worker_init,
                              initargs=(cube, cases)) as pool:
@@ -242,19 +248,19 @@ def run_region(region: int, cube: str, nb_rows: dict, workers: int, common: dict
         if t in (None, THETA_LI):
             residuals += [dict(test="A", region=region, model=case if t else "case1_free",
                                weighting=wname, h_function="hapke2002", **g, **common)
-                          for g in angle_groups(obs / pred, n, inc, emi, pha)]
+                          for g in angle_groups(obs / pred, n, *ang)]
 
     direct = []
     for case in LI2013:
         for hf in H_FUNCTIONS:
             pred = li_predict(geom, case, hf)
             direct.append(dict(region=region, model=case, h_function=hf, **LI2013[case],
-                               n_bins=len(obs), n_pixels=int(n.sum()), phase_min_deg=pha.min(),
-                               phase_max_deg=pha.max(), **direct_row(obs, pred, n, inc),
+                               n_bins=len(obs), n_pixels=int(n.sum()), phase_min_deg=ang[2].min(),
+                               phase_max_deg=ang[2].max(), **direct_row(obs, pred, n, df["std_iof"].to_numpy(), inc),
                                **common))
             residuals += [dict(test="B", region=region, model=case, weighting="none (no fit)",
                                h_function=hf, **g, **common)
-                          for g in angle_groups(obs / pred, n, inc, emi, pha)]
+                          for g in angle_groups(obs / pred, n, *ang)]
     return {"control": control, "fixed_theta": fits, "residuals": residuals, "direct": direct}
 
 
@@ -346,6 +352,10 @@ def _span(x, fmt: str) -> str:
     return f"{min(x):{fmt}} to {max(x):{fmt}}"
 
 
+def _outside(x) -> int:
+    return int(((x - 1).abs() > RULE_TOL).sum())
+
+
 def report(results: Path) -> str:
     t, r, d = (pd.read_csv(results / OUTPUTS[k]) for k in ("fixed_theta", "residuals", "direct"))
     free = t[t.theta_mode == "free"].set_index(["weighting", "region"])
@@ -429,9 +439,11 @@ def report(results: Path) -> str:
                          f"{x.ratio_std:.3f}", f"{x.ratio_mean_pix:.3f}",
                          f"{x.ratio_median_pix:.3f}", f"{x.ratio_std_pix:.3f}",
                          f"{x.cv_rmse_pct:.2f}", f"{x.scale:.4f}", f"{x.cv_rmse_scaled_pct:.2f}",
-                         "yes" if x.rule_scale_within_5pct else "NO"])
+                         "yes" if x.rule_scale_within_5pct else "NO",
+                         f"{x.scale_pix:.4f}", f"{x.scale_stat:.4f}"])
     L += _table(["Li case", "i,e", "mean", "median", "std", "mean (px)", "median (px)",
-                 "std (px)", "CV-RMSE %", "scale", "CV-RMSE % scaled", "within 5 %"], rows)
+                 "std (px)", "CV-RMSE %", "scale", "CV-RMSE % scaled", "within 5 %",
+                 "scale, px-weighted", "scale, 1/sigma2-weighted"], rows)
     k = F_SOLAR / F_SOLAR_SCHROEDER
     h02 = d[d.h_function == "hapke2002"]
     best = {w: ", ".join(f"{prof.loc[(w, reg)].chi2.idxmin():g}" for reg in REGIONS)
@@ -445,21 +457,35 @@ def report(results: Path) -> str:
           "(Li Case 1: 0.511, -0.294).",
           "- chi2 is not a likelihood here: the residuals are systematic, not random. chi2_nu is "
           "about 1 for the free floor fit by construction (the floor is its own residual "
-          "scatter) and about 2e4 for statistical weights. Li et al. give +-9 deg for theta_bar "
-          "from twice the minimum chi2 (their Section 6.4, F2 filter; other filters similar).",
+          "scatter) and "
+          f"{_span(free.loc['statistical'].chi2_nu, '.2g')} for statistical weights. Li et al. give +-9 deg for theta_bar "
+          "from twice the minimum chi2 (their Section 6.4, F2 filter; other filters similar). "
+          f"The free theta_bar here ({_span(free.theta_bar, '.1f')}) is inside 17.5 +- 9, and the "
+          "chi2 increase at 17.5 is below that factor of 2. The +- values in the tables above are "
+          "formal fit errors, a different and much narrower definition.",
           f"- Radiometry rule: the scale factor is {_span(iso.scale, '.3f')} (isotropic H) and "
           f"{_span(h02.scale, '.3f')} (Hapke 2002 H); "
-          f"{int(d.rule_scale_within_5pct.sum())} of {len(d)} are within +-5 %. The "
-          f"pixel-weighted mean ratio is {_span(iso.ratio_mean_pix, '.3f')} (isotropic H).",
+          f"{int(d.rule_scale_within_5pct.sum())} of {len(d)} are within +-5 %.",
+          "- **The verdict depends on the weighting of the scale factor.** The brief did not name "
+          "one; unweighted bins (as in Li's fits) were chosen before the run. With pixel weights "
+          f"the scale is {_span(iso.scale_pix, '.3f')} ({_outside(iso.scale_pix)} of {len(iso)} "
+          f"isotropic rows outside 5 %), with 1/sigma^2 weights {_span(iso.scale_stat, '.3f')} "
+          f"({_outside(iso.scale_stat)} of {len(iso)} outside). The pixel-weighted mean ratio is "
+          f"{_span(iso.ratio_mean_pix, '.3f')} ({_outside(iso.ratio_mean_pix)} of {len(iso)} "
+          "outside).",
           "- **The rule is not an independent check of the radiometry.** The I/F of these cubes "
           "uses f_solar = 892 W m-2, which the project records as derived by an \"albedo anchor\" "
-          "from Li et al. (2013) Table 2 Case 3 (CLAUDE.md; ARCHITECTURE_DECISIONS.md, deleted "
-          "in `f54f5bc`). Agreement in the overall level is therefore partly built in. The "
+          "from Li et al. (2013) Table 2 Case 3 (ARCHITECTURE_DECISIONS.md, deleted in "
+          "`f54f5bc`; CLAUDE.md says Table 2). The same note lists cross-checks of 846 "
+          "(blackbody) and 930 W m-2 (ASTM E490). Agreement in the overall level is therefore partly built in. The "
           "dependence on angle is not affected by f_solar.",
-          "- A published value that does not use Li et al.: 1.347 W m-2 nm-1 x 682 nm = "
-          f"{F_SOLAR_SCHROEDER:.1f} W m-2 (Schroeder et al. 2014, arXiv:1701.09027, p. 7; the 682 nm "
-          "is their fit to a Vesta spectrum). It would multiply every I/F and every scale "
-          f"factor by {k:.4f}: scale {_span(iso.scale * k, '.3f')} (isotropic H).",
+          "- For orientation only: Schroeder et al. (2014, arXiv:1701.09027, p. 7) give a clear-"
+          "filter solar flux of 1.347 W m-2 nm-1 and an effective width of 682 nm, which they "
+          "got by matching one Vesta image to a predicted I/F of 0.184 from a scaled "
+          f"ground-based spectrum. The product, {F_SOLAR_SCHROEDER:.1f} W m-2, would multiply every "
+          f"I/F and scale factor by {k:.4f} (scale {_span(iso.scale * k, '.3f')}, isotropic H). "
+          "That the band-integrated radiance of the 1B images corresponds to this width is an "
+          "assumption, not checked.",
           "- Test A uses the Hapke (2002) H-function like all fits of this project, Li et al. the "
           "isotropic one. Li et al. fitted i,e < 80 deg and phase 7.7 to ~80 deg; the cubes reach "
           f"{d.phase_max_deg.max():.0f} deg.",

@@ -120,7 +120,7 @@ def test_ratio_stats_and_weighted_median():
                                        (0.949, False)])
 def test_rule_is_five_percent_on_the_scale_factor(scale, ok):
     pred = np.array([0.1, 0.2, 0.3])
-    r = li.direct_row(scale * pred, pred, np.ones(3), np.array([5.0, 15.0, 25.0]))
+    r = li.direct_row(scale * pred, pred, np.ones(3), np.ones(3), np.array([5.0, 15.0, 25.0]))
     assert r["scale"] == pytest.approx(scale, rel=1e-12)
     assert r["cv_rmse_scaled_pct"] == pytest.approx(0.0, abs=1e-10)
     assert r["rule_scale_within_5pct"] is ok
@@ -208,6 +208,67 @@ def test_fixed_fit_is_the_minimum_at_17_5_degrees(region, wname):
                                     pytest.approx(ref.x[1], abs=1e-4))
     # Near the minimum chi2 is flat: a relative 1e-6 allows for the fitter's 1e-8 ftol.
     assert row["chi2"] == pytest.approx(ref.fun, rel=1e-6)
+
+
+def _ref_all(g, w, gg, tb, iso):
+    return np.array([_ref_iof(*v, w, gg, tb, iso) for v in g])
+
+
+def _expect_groups(out, g, n, ratio, **key):
+    """Every group row of one model against means written out here; returns the row count."""
+    axes = {"incidence": g[:, 0], "emission": g[:, 1], "phase": g[:, 2],
+            "max_ie": g[:, :2].max(axis=1)}
+    rows = [r for r in out["residuals"] if all(r[k] == v for k, v in key.items())]
+    for r in rows:
+        s = (axes[r["axis"]] >= r["lo_deg"]) & (axes[r["axis"]] < r["hi_deg"])
+        assert r["n_bins"] == s.sum()
+        assert r["mean_obs_over_model"] == pytest.approx(ratio[s].mean(), rel=1e-9)
+        assert r["mean_obs_over_model_pix"] == pytest.approx(
+            np.average(ratio[s], weights=n[s]), rel=1e-9)
+    return len(rows)
+
+
+@pytest.mark.parametrize("wname", li.WEIGHTINGS)
+@pytest.mark.parametrize("theta", [None, 17.5])
+def test_fit_rows_recomputed_with_the_reference(region, wname, theta):
+    """Metrics, chi2 increase and angle groups of a fit row from its own w, g, theta_bar.
+    rel 1e-9: the reference agrees with the model to 1e-11 and residuals are ~3 % of I/F."""
+    cube, _, g, iof, out = region
+    n = pd.read_parquet(cube).n_pixels.to_numpy()
+    rows = {r["theta_mode"] if r["theta_mode"] == "free" else r["theta_bar"]: r
+            for r in out["fixed_theta"] if r["weighting"] == wname}
+    row = rows["free" if theta is None else theta]
+    pred = _ref_all(g, row["w"], row["g"], row["theta_bar"], False)
+    resid = iof - pred
+    trend = pd.Series(resid).groupby(g[:, 0] // 10).transform("mean").to_numpy()
+    for q, v in (("cv_rmse_pct", resid), ("cv_trend_pct", trend), ("cv_other_pct", resid - trend)):
+        assert row[q] == pytest.approx(100 * np.sqrt(np.mean(v ** 2)) / iof.mean(), rel=1e-9)
+    assert row["frms_pct"] == pytest.approx(100 * np.sqrt(np.mean((resid / iof) ** 2)), rel=1e-9)
+    assert row["delta_chi2"] == pytest.approx(row["chi2"] - rows["free"]["chi2"], abs=1e-9)
+    assert row["chi2_over_free"] == pytest.approx(row["chi2"] / rows["free"]["chi2"], rel=1e-12)
+    model = "case1_free" if theta is None else "case1_theta17.5"
+    assert _expect_groups(out, g, n, iof / pred, model=model, weighting=wname) > 10
+
+
+@pytest.mark.parametrize("case", ["li_case1", "li_case3"])
+def test_direct_rows_recomputed_with_the_reference(region, case, monkeypatch):
+    cube, _, g, iof, out = region
+    df = pd.read_parquet(cube)
+    w, b0, h, gg, tb = TABLE2[case][:5]
+    monkeypatch.setattr("tests.test_hapke_independent_reference.B0", b0)
+    monkeypatch.setattr("tests.test_hapke_independent_reference.H_SHOE", h)
+    for hf, iso in (("isotropic", True), ("hapke2002", False)):
+        pred = _ref_all(g, w, gg, tb, iso)
+        row = next(r for r in out["direct"] if (r["model"], r["h_function"]) == (case, hf))
+        n = df.n_pixels.to_numpy()
+        for q, wt in (("scale", np.ones(len(g))), ("scale_pix", n), ("scale_stat", n / df.std_iof.to_numpy() ** 2)):
+            slope = np.linalg.lstsq((np.sqrt(wt) * pred)[:, None], np.sqrt(wt) * iof, rcond=None)[0][0]
+            assert row[q] == pytest.approx(slope, rel=1e-9)
+        for q, s in (("cv_rmse_pct", 1.0), ("cv_rmse_scaled_pct", row["scale"])):
+            assert row[q] == pytest.approx(
+                100 * np.sqrt(np.mean((iof - s * pred) ** 2)) / iof.mean(), rel=1e-9)
+        assert row["ratio_mean"] == pytest.approx((iof / pred).mean(), rel=1e-9)
+        assert _expect_groups(out, g, n, iof / pred, model=case, h_function=hf) > 10
 
 
 def test_residual_rows_and_no_overwrite(region, tmp_path):
