@@ -1,0 +1,25 @@
+{
+  "include": ["tests/**/*.py"],
+  "exclude": [
+    "**/*.ipynb",
+    "notebooks/**",
+    "data/**",
+    "outputs/**",
+    "results/**",
+    "logs/**",
+    "kernels/**",
+    "**/*.{parquet,csv,npy,npz,h5,hdf5,fits,fit,img,lbl,tif,tiff,bds,bsp,bc,tm,ti,tf,tls,tsc,tpc,png,jpg,pdf}"
+  ],
+  "rules": [
+    {
+      "path": "tests/**/*.py",
+      "rule": "This is a physics regression test for a Hapke photometry pipeline (Dawn/FC Vesta). Report only real problems:\n- A tolerance loosened, an assertion removed or weakened, a test skipped/xfailed/deleted, or an expected value changed to match new output, without a stated reason.\n- A physics reference transcribed from src/ instead of written from the paper's equations (a reference that copies the implementation proves nothing).\n- A tolerance with no derivation in a comment (float32 storage, conditioning, ulp).\n- A test that needs real data or /scratch but is not marked @pytest.mark.slow.\nNo style, naming or docstring comments.",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/*.py",
+      "rule": "This is a Hapke photometry pipeline for Dawn/FC Vesta images. Report only real problems in these areas:\n- Units: degrees vs radians (GeometryBatch takes radians; check np.deg2rad/np.radians/np.degrees at every call), milliseconds vs seconds (EXPOSURE_DURATION is in ms; SPICE ET is in seconds).\n- Pixel orientation: compute_pixel_rays, getfov corners (must be matched by sign, never by list order), SAMPLE_AXIS_BY_PHASE, orientation_check, and downstream code that must use only images whose orientation status is PASS.\n- Hapke model (src/photometry/models/hapke.py): must follow Hapke (2012) eqs. 12.45-12.55. Reflectance must stay reciprocal (I/F divided by mu0 symmetric under i <-> e), and macroscopic roughness must darken, not brighten.\n- Silent changes to defaults, cuts (incidence/emission limits, the iof > 0.01 dark-pixel cut), bin size, weighting, H-function choice (isotropic_h) or fixed parameters (B0, h).\n- New or changed physics code with no test.\n- Data paths outside /scratch, or heavy work (DuckDB on large parquet, geometry grinds, MCMC) not run through srun/sbatch on the Curta cluster.\nNo style, naming, formatting or docstring comments.",
+      "merge_system_rule": true
+    }
+  ]
+}
