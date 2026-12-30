@@ -18,7 +18,7 @@ _spec = importlib.util.spec_from_file_location("extract_notebook_results", SCRIP
 enr = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(enr)
 
-CUBE = "/data/golden/survey_binned_x_i60_e60_iqr_v2_provisional.parquet"
+CUBE = "/data/golden/survey_binned_gaskell_dsk256_110825_i60_e60_iqr_v2_provisional.parquet"
 
 # results_df(results) for two weightings: wrapped columns, sparse MultiIndex
 RESULTS_MULTI = """\
@@ -360,9 +360,9 @@ def test_v2_and_v3_rows_of_the_same_fit_are_both_kept(tmp_path: Path):
         assert (a["cube"], b["cube"]) == (Path(CUBE).name, Path(CUBE_V3).name)
     assert len(_run(nb, out)) == 6                    # rerun of v3: still deduplicated
     md = out.with_suffix(".md").read_text()
-    assert md.index("## Geometry v3_grv221108: current") < md.index(
-        "## Geometry v2: superseded")
-    assert "## v2 vs v3_grv221108, floor weighting" in md
+    assert md.index("## Geometry v3_grv221108, shape icq0256: current") < md.index(
+        "## Geometry v2, shape gaskell_dsk256_110825: superseded")
+    assert "## v2 vs v3_grv221108 (icq0256), floor weighting" in md
     assert "0.523913 → 0.523913 (Δ +0)" in md
 
 
@@ -390,6 +390,75 @@ def test_cube_without_geometry_label_is_not_harvested(tmp_path: Path):
     assert enr.main(["--notebooks", str(nb), "--dark-cut", "nocut",
                      "--output", str(out)]) == 1
     assert _read(out) == []
+
+
+CUBE_512, CUBE_1024 = (CUBE_V3.replace("icq0256", q) for q in ("icq0512", "icq1024"))
+
+
+def test_shape_is_read_from_the_cube_name():
+    assert enr.shape_from_cube(CUBE) == "gaskell_dsk256_110825"
+    assert [enr.shape_from_cube(c) for c in (CUBE_V3, CUBE_512, CUBE_1024)] == [
+        "icq0256", "icq0512", "icq1024"]
+    assert enr.shape_from_cube("/icq0512_x/survey_binned_i50_e50_v3_nocut.parquet") == ""
+    assert enr.shape_from_cube("a_icq0256_b_icq0512_c.parquet") == ""     # ambiguous
+    # same geometry label for the three meshes: only the shape tells them apart
+    assert {enr.geometry_from_cube(c) for c in (CUBE_V3, CUBE_512, CUBE_1024)} == {"v3_grv221108"}
+
+
+def test_the_same_notebook_on_three_meshes_gives_three_sets_of_rows(tmp_path: Path):
+    """Same notebook, case, weighting, dark cut and geometry label; only the DSK differs.
+    Without shape in the key the finer meshes' rows are dropped as duplicates."""
+    out = tmp_path / "res.csv"
+    nb = tmp_path / "hapke_region_60.ipynb"
+    _run(_notebook(nb), out)                                    # v2, for the v2-vs-v3 table
+    first = _run(_notebook(nb, CUBE_V3), out)
+    _run(_notebook(nb, CUBE_1024), out)
+    rows = _run(_notebook(nb, CUBE_512), out)
+    assert len(rows) == 12
+    assert rows[:6] == first                                    # earlier rows untouched
+    for q, cube in (("icq0256", CUBE_V3), ("icq0512", CUBE_512), ("icq1024", CUBE_1024)):
+        got = [r for r in rows if r["shape"] == q]
+        assert len(got) == 3 and {r["cube_path"] for r in got} == {cube}
+    assert len(_run(nb, out)) == 12                             # a rerun is still a duplicate
+
+    # the v2-vs-v3 table compares icq0256 only, whatever is logged after it
+    edited = [dict(r, w="0.999999") if r["shape"] in ("icq0512", "icq1024") else r for r in rows]
+    table = "\n".join(enr.old_vs_new(edited))
+    assert "0.523913 → 0.523913" in table and "0.999999" not in table
+    md = out.with_suffix(".md").read_text()
+    order = [md.index(f"## Geometry v3_grv221108, shape {q}:") for q in ("icq0256", "icq0512", "icq1024")]
+    assert order == sorted(order)
+
+
+def test_existing_rows_get_the_shape_label_and_nothing_else(tmp_path: Path):
+    out = tmp_path / "res.csv"
+    nb = tmp_path / "hapke_region_60.ipynb"
+    _run(_notebook(nb), out)
+    old = _run(_notebook(nb, CUBE_V3), out)
+    cols = [c for c in old[0] if c != "shape"]                 # a log written before the column
+    with out.open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(old)
+    assert enr.main(["--label-only", "--output", str(out)]) == 0
+    assert _read(out) == old
+    assert enr.main(["--label-only", "--output", str(out)]) == 0   # idempotent
+    assert _read(out) == old
+
+
+def test_cube_without_shape_is_not_harvested(tmp_path: Path):
+    out = tmp_path / "res.csv"
+    nb = _notebook(tmp_path / "hapke_region_60.ipynb",
+                   "/data/golden/survey_binned_i60_e60_grv221108_v3_nocut.parquet")
+    assert enr.main(["--notebooks", str(nb), "--dark-cut", "nocut", "--output", str(out)]) == 1
+    assert _read(out) == []
+
+
+def test_committed_log_has_the_shape_of_each_cube():
+    rows = _read(PROJECT_ROOT / "results" / "hapke_case_regions.csv")
+    assert rows and all(r["shape"] == enr.shape_from_cube(r["cube"]) != "" for r in rows)
+    keys = [tuple(r[k] for k in enr.KEY) for r in rows]
+    assert len(set(keys)) == len(keys)
 
 
 # Case 3 with B0 on its bound: value printed, error NaN, edge True
@@ -421,5 +490,5 @@ def test_parameter_at_a_limit_is_flagged(tmp_path: Path):
     assert row["geometry"] == "v3_grv221108"
     md = (tmp_path / "res.md").read_text()
     assert "2.000000 ± NaN ⚠ at limit" in md
-    assert "Rows with a parameter at a limit: 1: v3_grv221108 i<60, e<60 case3 floor (B0)" in md
+    assert "Rows with a parameter at a limit: 1: v3_grv221108 icq0256 i<60, e<60 case3 floor (B0)" in md
     assert "all five free = Li et al. 2013 disk-resolved Case 3 (Table 2)" in md

@@ -382,7 +382,7 @@ The `iof > 0.01` pre-filter (Config A of `scripts/utils/run_prelim_physfilter.py
 
 Without the shadow filter (full data): fRMS=24.975%, theta_bar=3.592°, w=0.3806 (from `prelim_physfilter_25799987.out`, Config B, 949 bins).
 
-**Results log:** fit results harvested from executed notebooks live in `results/hapke_case_regions.csv` (column `geometry`: **`v3_grv221108` = current, `v2` = superseded**, see "Survey v3" and "Fits on v3") (one row per notebook × case × weighting × dark_cut × geometry; `.md` beside it is regenerated, don't edit), values copied verbatim from saved outputs, blank = not printed.
+**Results log:** fit results harvested from executed notebooks live in `results/hapke_case_regions.csv` (column `geometry`: **`v3_grv221108` = current, `v2` = superseded**, see "Survey v3" and "Fits on v3") (column `shape` = the DSK, icq0256 / icq0512 / icq1024 or gaskell_dsk256_110825 for v2: filter on it, three meshes share the label `v3_grv221108`) (one row per notebook × case × weighting × dark_cut × geometry × shape; `.md` beside it is regenerated, don't edit), values copied verbatim from saved outputs, blank = not printed.
 Append a new run (read-only on the notebook, on a compute node): `python scripts/analysis/extract_notebook_results.py --notebooks <nb.ipynb ...> --dark-cut <label> --cube-must-contain <cube-name-part, e.g. _nocut> --output results/hapke_case_regions.csv` (existing keys are skipped; `--replace` overwrites; notebooks whose printed cube doesn't match are refused, so a stale run can't be logged under the wrong dark_cut).
 
 ## Data Sources

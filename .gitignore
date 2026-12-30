@@ -81,6 +81,7 @@ results/*
 !results/li2013_direct_comparison.csv
 !results/li2013_fixed_theta.csv
 !results/li2013_residuals_by_angle.csv
+!results/INCIDENTS_shape_grind.md
 !results/shape_resolution_50img.csv
 !results/shape_resolution_50img.md
 results_tif/

@@ -200,7 +200,8 @@ def cmd_fit(a) -> int:
     nb_rows = {}
     with open(a.notebook_csv, newline="") as f:
         for r in csv.DictReader(f):
-            if (r["geometry"] == "v3_grv221108" and r["dark_cut"] == "nocut"
+            if (r["geometry"] == "v3_grv221108" and r["shape"] == "icq0256"
+                    and r["dark_cut"] == "nocut"
                     and r["notebook"].endswith(f"hapke_region_{a.region}.ipynb")):
                 nb_rows[(r["case"], r["weighting"])] = r
     if len(nb_rows) != 12:

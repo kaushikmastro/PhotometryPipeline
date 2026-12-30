@@ -3,11 +3,13 @@
 #SBATCH --nodes=1 --ntasks=1 --cpus-per-task=4 --mem=24G
 #SBATCH --partition=main --qos=standard --time=06:00:00
 #SBATCH --output=/home/kaushim07/photometry_mcmc_env/logs/engine_gate_%x_%j.out
-# usage: sbatch -J gate_<name> scripts/submit/submit_engine_gate.sh <name> <phase> <images file> \
-#            [<reference geometry dir> ...]
+# usage: sbatch -J gate_<name> scripts/submit/submit_engine_gate.sh [--shape icq0256|icq0512|icq1024] \
+#            [--checkout <dir>] <name> <phase> <images file> [<reference geometry dir> ...]
+# --shape: the DSK (default icq0256). --checkout: the worktree whose code and kernels/ are used
+# (default: the main checkout); inputs and outputs/ always belong to the main checkout.
 # Registration gate of the geometry engine itself (CLAUDE.md "Registration gate"): trace the
-# images with the production entry point run_geometry.py (DSK256, the fixed metakernel
-# kernels/dawn_vesta_grv221108_v1.tm, the phase table's column direction, no overrides), in
+# images with the production entry point run_geometry.py (mode DSK256, the shape's fixed
+# metakernel, see shape_common.sh; the phase table's column direction, no overrides), in
 # pilot batches of <= 10 images; copy the geometry to scratch at once; then
 #   survey: check_registration.py (median shift + common rotation, the pass rule),
 #           crater_check.py on the 5 fixed gate images (gate JSON that can license a grind),
@@ -15,34 +17,36 @@
 #   hamo/lamo: crater_check.py on all images (orientation verdicts are in the manifest).
 # Outputs: outputs/engine_gate/<name>/, copied to $R/<name>_outputs. Geometry: $R/<name>/.
 # Nothing existing is overwritten (checked before tracing).
+# Exit 3 if the crater gate fails or check_registration's verdict is STOP or inconclusive.
 set -u
-N=$1; PH=$2; LIST=$3; shift 3; REFS="$*"
-cd /home/kaushim07/photometry_mcmc_env
-hostname; git rev-parse HEAD; git status --porcelain -- src scripts kernels
+M=/home/kaushim07/photometry_mcmc_env
+SHAPE=icq0256; W=$M
+while [[ "${1:-}" == --* ]]; do case "$1" in --shape) SHAPE=$2;; --checkout) W=$2;; *) echo "unknown option $1"; exit 1;; esac; shift 2; done
+. $W/scripts/submit/shape_common.sh
+[ $# -ge 3 ] && [ -s "$3" ] || { echo "need <name> <phase> <images file> after the options, got: $*"; exit 1; }
+[[ " $*" == *" --"* ]] && { echo "options go before <name>: $*"; exit 1; }
+N=$1; PH=$2; LIST=$(realpath "$3"); shift 3; REFS="$*"
+guard_node
+cd $W
+hostname; git rev-parse HEAD; git status --porcelain -- src scripts kernels; echo "shape $SHAPE, $MK"
 D=/scratch/kaushim07/vesta_data
 R=$D/geometry/engine_gate_grv221108
-MK=$PWD/kernels/dawn_vesta_grv221108_v1.tm
-O=outputs/engine_gate/$N
+O=$M/outputs/engine_gate/$N
 for p in $O $R/$N $R/$N.partial $R/${N}_outputs; do
   [ -e $p ] && { echo "$p exists; use a new name (no overwrite)"; exit 1; }
 done
-[ -f $MK ] || { echo "$MK missing"; exit 1; }
 mkdir -p $R $O
 IMGS=$(grep -v '^#' $LIST | cut -d, -f1 | sed '/^$/d' | tr '\n' ' ')
 NIMG=$(echo $IMGS | wc -w)
 echo "phase $PH, $NIMG images: $IMGS"
 L=${TMPDIR:-/tmp}/engine_gate_$SLURM_JOB_ID; RAW=$L/data/calibrated_raw_images/$PH
 mkdir -p $RAW $L/lists
-stage () { for k in 1 2 3; do timeout 240 cp "$1" "$2" && return 0; echo "retry $k $1"; done; echo "FAILED $1"; exit 1; }
 # copy a directory tree to scratch file by file (a single cp -r hung on Lustre, job 27117453)
-tocopy () { local s=$1 d=$2 f k ok; mkdir -p "$d" || return 1
-  for f in $(cd "$s" && find . -type f | sort); do ok=0
-    for k in 1 2 3 4; do mkdir -p "$d/$(dirname $f)" && timeout 300 cp "$s/$f" "$d/$f" \
-      && [ $(stat -c %s "$s/$f") = $(stat -c %s "$d/$f") ] && ok=1 && break; echo "copy retry $k $f"; sleep 20; done
-    [ $ok = 1 ] || { echo "COPY FAILED $f"; return 1; }
-  done; }
-for id in $IMGS; do for e in IMG LBL; do stage $D/calibrated_raw_images/$PH/$id.$e $RAW/; done; done
+tocopy () { local s=$1 d=$2 f; mkdir -p "$d" || return 1
+  for f in $(cd "$s" && find . -type f | sort); do put "$s/$f" "$d/${f#./}" || return 1; done; }
+for id in $IMGS; do for e in IMG LBL; do stage $D/calibrated_raw_images/$PH/$id.$e $RAW || exit 1; done; done
 source ~/miniforge3/etc/profile.d/conda.sh; conda activate photomc_env
+preflight $D/calibrated_raw_images/$PH/${IMGS%% *}.IMG
 # pilot batches of <= 10; run_geometry counts the images already in the output dir too, so the
 # 20 Survey images pass ungated only because they are the fixed PILOT_IMAGES set
 i=0; for id in $IMGS; do echo $RAW/$id.IMG >> $L/lists/batch_$((i / 10)).txt; i=$((i + 1)); done
@@ -60,13 +64,16 @@ G=$L/data/geometry/gate/$PH
 cp $L/data/geometry/gate/orientation_manifest.csv $O/ 2>/dev/null
 # keep the geometry first (new directory only): a later stall must not lose it
 tocopy $L/data/geometry/gate $R/$N.partial && mv $R/$N.partial $R/$N \
-  && echo "copied to $R/$N" || echo "COPY TO SCRATCH FAILED: $R/$N.partial incomplete"
+  && echo "copied to $R/$N" || { echo "COPY TO SCRATCH FAILED: $R/$N.partial incomplete"; RC_T=4; }
 echo "$((T1 - T0)) $NIMG 4" > $O/trace_wall_s_nimg_workers.txt
 RC=${RC_T:-0}
 if [ "$PH" = survey ]; then
-  python -u scripts/diagnostics/check_registration.py --catalog outputs/pole_check/catalog.csv \
+  python -u scripts/diagnostics/check_registration.py --catalog $M/outputs/pole_check/catalog.csv \
       --raw-dir $RAW --geometry-dir $G --metakernel $MK --images $IMGS --output-dir $O/check \
       || { echo "CHECK FAILED"; RC=1; }
+  V=$(python -c "import json, sys; print(json.load(open(sys.argv[1]))['decision']['verdict'])" $O/check/fit.json)
+  echo "check_registration verdict: $V"
+  case "$V" in "pole fine"|"fine for 1-deg maps"*) ;; *) RC=3;; esac
   python -u scripts/diagnostics/crater_check.py --geometry-dir $G --raw-dir $RAW --phase survey \
       --output $O/survey_gate.json; CG=$?; echo "crater gate exit $CG (0 PASS, 3 FAIL)"; [ $CG = 0 ] || RC=3
   for ref in $REFS; do
@@ -79,5 +86,5 @@ else
   python -u scripts/diagnostics/crater_check.py --geometry-dir $G --raw-dir $RAW --images $IMGS \
       --output $O/crater_${PH}.json; CG=$?; echo "crater check exit $CG (0 PASS, 3 FAIL)"; [ $CG = 0 ] || RC=3
 fi
-tocopy $O $R/${N}_outputs && echo "outputs copied to $R/${N}_outputs"
+tocopy $O $R/${N}_outputs && echo "outputs copied to $R/${N}_outputs" || { echo "COPY OF THE OUTPUTS FAILED"; [ $RC = 0 ] && RC=4; }
 exit $RC

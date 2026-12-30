@@ -1,4 +1,29 @@
-# Survey v3 grind (Dec 27-28 2026), as run
+# Survey v3 grind: icq0256 (Dec 27-28 2026) and icq0512 / icq1024
+
+**Now:** the scripts take the DSK as `--shape icq0256|icq0512|icq1024` (default icq0256) and the
+worktree to run from as `--checkout` (gate and grind must use the same one). Shared helpers:
+`../shape_common.sh`. The three weaknesses listed at the end are fixed: per-batch logs are kept in
+`<v3>/logs/batch_logs/`, a local output is deleted only after its copy is verified (sha256), and an
+image without output for any reason but missing FC2 pointing gives exit 5.
+
+1. gate: `sbatch ../submit_engine_gate.sh --shape <q> --checkout <dir> <name> survey gate_images20.txt`
+2. grind: `sbatch grind_v3.sh --shape <q> --checkout <dir> [--part p/n] slice_<k>.txt <gate.json> <commit>`
+3. `sbatch finalize_v3.sh --shape <q> --checkout <dir> <commit>`, then `../submit_crater_check.sh`
+   on `crater_images_40_seed20261227.txt` (the 40 images of icq0256)
+4. `common_pass.py`: images with orientation PASS in all three shapes; stops unless they are the
+   icq0256 PASS images. `cubes_v3.sh --shape <q> --checkout <dir> <that list>`
+
+Absolute paths for the slice, image list and gate files; options before the other arguments.
+
+Dec 30 2026: the odd-numbered Curta nodes hang on Lustre OSTs 18-23 and are drained by any job that
+reads there. Every script refuses nodes outside `../node_guard.sh` (exit 8): submit with `-w c020` or
+`-w c028`. Exit 7 (a kernel or raw image unreadable): stop, do not resubmit.
+
+Test of the grind script with a stub tracer: `tests/grind_v3_smoke.sh` (`pytest --run-slow`).
+
+## The icq0256 grind as run (Dec 27-28 2026)
+
+The scripts below as they ran are in git (`d6aaa0b`) and in `<v3>/logs/`.
 
 Full Survey geometry with the grv221108 kernel set (`kernels/dawn_vesta_grv221108_v1.tm`,
 DSK icq0256) at main `4db1e81`, licensed by the engine gate of job 27131774
@@ -23,10 +48,10 @@ names its new path. Nothing else differs.
 Crater check: `scripts/submit/submit_crater_check.sh <v3 survey dir> <raw survey dir>
 outputs/grind_v3/crater40_seed20261227.json <the 40 ids>` (job 27138610).
 
-Known weaknesses of `grind_v3.sh` (Dec 28 review; the v3 products were checked independently
+Known weaknesses of the Dec 27 `grind_v3.sh`, fixed since (Dec 28 review; the v3 products were checked independently
 and are complete): the job log keeps only the last 3 lines of each batch log (the per-image
 "Saved" lines and the gate line are lost; that each batch passed the gate shows only as the
 absence of exit 2); local outputs of a batch are deleted even when their copy to scratch
 failed (RC=4; a rerun of the slice traces them again); copies are checked by size, not by
 hash (11 files needed a copy retry; all 1,120 parquets read cleanly afterwards and the
-i,e<50 cube was reproduced exactly from them). Fix these before reusing the script.
+i,e<50 cube was reproduced exactly from them).
