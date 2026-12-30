@@ -49,6 +49,8 @@ all_ids = [l.strip() for l in open(a.all_ids) if l.strip()]
 have_pq = {Path(x).name.replace("_geometry.parquet", "") for x in glob.glob(str(F / "*_geometry.parquet"))}
 have_js = {Path(x).name.replace("_orientation.json", "") for x in glob.glob(str(F / "*_orientation.json"))}
 stray = sorted(set(os.listdir(F)) - {f"{i}_geometry.parquet" for i in have_pq} - {f"{i}_orientation.json" for i in have_js})
+left = [f for f in stray if ".tmp." in f]          # copies of killed jobs: listed, ignored, deleted by the user only
+stray = [f for f in stray if ".tmp." not in f]
 
 # reasons for images without geometry: the grind's failure logs (last entry per image)
 reason = {}
@@ -125,7 +127,7 @@ summary = {
     "host": socket.gethostname(), "n_raw": len(all_ids), "n_parquet": len(have_pq), "n_sidecar": len(have_js),
     "n_manifest": len(m), "status_counts": m["status"].value_counts().to_dict(),
     "letters_pass": Counter(i[-1] for i in pass_ids), "n_missing": len(missing),
-    "missing": miss_rows, "stray_files": stray, "metadata_sidecar_mismatch": mismatch,
+    "missing": miss_rows, "stray_files": stray, "leftover_tmp_files": left, "metadata_sidecar_mismatch": mismatch,
     "provenance_values": prov, "rows_total": int(sum(nrows.values())),
     "crater_pick": {"seed": a.seed, "n_candidates": len(cand), "n_used_before_excluded": len(set(pass_ids) & used),
                     "images": pick},

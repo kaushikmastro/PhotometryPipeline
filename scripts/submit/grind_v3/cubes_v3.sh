@@ -3,7 +3,7 @@
 #SBATCH --partition=main --qos=standard --time=08:00:00
 #SBATCH --comment=shape_grind --no-requeue
 #SBATCH --output=/home/kaushim07/photometry_mcmc_env/logs/%x_%j.out
-# usage: sbatch -J cubes_<shape> scripts/submit/grind_v3/cubes_v3.sh --shape icq0512|icq1024 [--checkout <dir>] [<image list csv>]
+# usage: submit_allowed.sh -J cubes_<shape> scripts/submit/grind_v3/cubes_v3.sh --shape icq0512|icq1024 [--checkout <dir>] [<image list csv>]
 # Golden cubes from a v3 Survey geometry: --min-iof-cos 0, i,e < 50/60/70/80, otherwise the
 # builder's defaults (as the v2 nocut cubes). Images: the list of common_pass.py (PASS in all three
 # shapes) if given, else the PASS images of the shape's own manifest (how icq0256 was built).
@@ -33,7 +33,7 @@ for id in $(cat $L/ids.txt); do stage $V/survey/${id}_geometry.parquet $L/stage 
 echo "staged $(wc -l < $L/ids.txt) parquets in $(( $(date +%s) - t )) s"
 RC=0
 for X in 50 60 70 80; do n=survey_binned_${SHAPE}_i${X}_e${X}_grv221108_v3_nocut.parquet; t=$(date +%s)
-  python -u scripts/extract/build_golden_from_geometry.py --geometry-dir $V/survey \
+  once 3600 python -u scripts/extract/build_golden_from_geometry.py --geometry-dir $V/survey \
       --orientation-csv $IMGS --incidence $X --emission $X --min-iof-cos 0 \
       --threads 16 --memory 90GB --stage-dir $L/stage --output $L/out/$n || { echo "CUBE FAILED $X"; RC=1; continue; }
   echo "cube $X built in $(( $(date +%s) - t )) s"

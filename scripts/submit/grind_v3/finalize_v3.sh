@@ -1,11 +1,11 @@
 #!/bin/bash
 #SBATCH --job-name=finalize_v3 --nodes=1 --ntasks=1 --cpus-per-task=2 --mem=8G
-#SBATCH --partition=main --qos=standard --time=01:00:00
+#SBATCH --partition=main --qos=standard --time=01:30:00
 #SBATCH --comment=shape_grind --no-requeue
 #SBATCH --output=/home/kaushim07/photometry_mcmc_env/logs/%x_%j.out
-# usage: sbatch -J finalize_<shape> scripts/submit/grind_v3/finalize_v3.sh --shape icq0512|icq1024 [--checkout <dir>] <commit>
+# usage: submit_allowed.sh -J finalize_<shape> scripts/submit/grind_v3/finalize_v3.sh --shape icq0512|icq1024 [--checkout <dir>] <commit>
 # (icq0256 was finalized on Dec 28 2026; the output folder must not exist, so it is refused.)
-# Exit 7: a hung /scratch access: STOP, resubmit nothing (shape_common.sh).
+# Exit 7: a hung /scratch access: STOP, submit nothing; 6: out of time (shape_common.sh).
 # Same 40 crater images as icq0256; status changes against the icq0256 manifest are listed.
 set -u
 M=/home/kaushim07/photometry_mcmc_env; SHAPE=icq0256; W=$M
@@ -17,7 +17,7 @@ cd $W; hostname; git rev-parse --short HEAD
 G=/scratch/kaushim07/vesta_data/geometry; V=$G/grv221108_${SHAPE}_v3; O=$M/outputs/grind_v3/finalize_$SHAPE; H=scripts/submit/grind_v3
 for p in $O $V/finalize $V/orientation_manifest.csv; do must 60 test -e $p && { echo "$p exists (no overwrite)"; exit 1; }; done
 source ~/miniforge3/etc/profile.d/conda.sh; conda activate photomc_env
-must 3000 python -u $H/finalize_v3.py --v3 $V --shape $SHAPE --expect-commit $1 --all-ids $H/all_survey_ids.txt \
+once 3000 python -u $H/finalize_v3.py --v3 $V --shape $SHAPE --expect-commit $1 --all-ids $H/all_survey_ids.txt \
   --used-before $H/used_before.txt --uncovered $M/outputs/direction_test/fc2_ck_uncovered_engine_rule.csv \
   --crater-list $H/crater_images_40_seed20261227.txt --reference-manifest $G/grv221108_icq0256_v3/orientation_manifest.csv --out $O
 RC=$?

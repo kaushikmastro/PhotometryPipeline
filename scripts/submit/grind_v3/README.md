@@ -6,22 +6,28 @@ worktree to run from as `--checkout` (gate and grind must use the same one). Sha
 `<v3>/logs/batch_logs/`, a local output is deleted only after its copy is verified (sha256), and an
 image without output for any reason but missing FC2 pointing gives exit 5.
 
-1. gate: `sbatch ../submit_engine_gate.sh --shape <q> --checkout <dir> <name> survey gate_images20.txt`
-2. grind: `sbatch grind_v3.sh --shape <q> --checkout <dir> [--part p/n] slice_<k>.txt <gate.json> <commit>`
-3. `sbatch finalize_v3.sh --shape <q> --checkout <dir> <commit>`, then `../submit_crater_check.sh`
+1. gate: `../submit_allowed.sh ../submit_engine_gate.sh --shape <q> --checkout <dir> <name> survey gate_images20.txt`
+2. grind: `../submit_allowed.sh grind_v3.sh --shape <q> --checkout <dir> [--part p/n] slice_<k>.txt <gate.json> <commit>`
+3. `../submit_allowed.sh finalize_v3.sh --shape <q> --checkout <dir> <commit>`, then `../submit_crater_check.sh`
    on `crater_images_40_seed20261227.txt` (the 40 images of icq0256)
 4. `common_pass.py`: images with orientation PASS in all three shapes; stops unless they are the
    icq0256 PASS images. `cubes_v3.sh --shape <q> --checkout <dir> <that list>`
 
 Absolute paths for the slice, image list and gate files; options before the other arguments.
 
-Dec 30 2026: the odd-numbered Curta nodes hang on Lustre OSTs 18-23 and are drained by any job that
-reads there. Every script refuses nodes outside `../node_guard.sh` (exit 8): submit with `-w c020` or
-`-w c028`. Exit 7 = a `/scratch` access made no progress within its limit, or an input was unreadable: the job
-stops at once without a retry, names the file and cancels the other jobs of these scripts
-(`--comment=shape_grind`). Resubmit nothing; tell the user. Only ordinary copy errors are retried.
-The tracer and the checks have limits too (4 h per batch of 16 images, 3 h per gate batch, 0.5-1 h per check):
-SPICE reads the kernels from scratch. `--no-requeue`: SLURM must not restart a job by itself.
+Submit with `../submit_allowed.sh` in place of `sbatch`. It lists my jobs, refuses if they use (or could
+use) more than 2 nodes, and lets SLURM take whichever of the 11 allowed even nodes (`../node_guard.sh`) is
+free first; the job checks both again when it starts (exit 8). Reason: on Dec 30 2026 the odd-numbered nodes
+hung on Lustre OSTs 18-23, and SLURM drains the node of a job with a hung access.
+
+An access to `/scratch` that exceeds its limit is killed. Process gone within 60 s: a stall, logged in
+`logs/scratch_stalls.txt` and tried again, at most twice. Process still alive, 3 stalled files in a row, more
+than 10 in an hour over all jobs, or a third stall of the same access: exit 7, which names the file and
+cancels the other jobs of these scripts (`--comment=shape_grind`). After exit 7 submit nothing; tell the user.
+The tracer (3 h per batch) and the checks (0.5-1 h) are not retried: exit 7.
+Exit 6: not enough of the job's time is left to stop the next step before SLURM does; submit the same slice
+again. `--no-requeue`: SLURM never restarts a job by itself. `.tmp` files of killed copies are listed and
+ignored, never counted as finished and never deleted by the scripts.
 
 Test of the grind script with a stub tracer: `tests/grind_v3_smoke.sh` (`pytest --run-slow`).
 

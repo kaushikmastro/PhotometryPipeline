@@ -1,10 +1,10 @@
 #!/bin/bash
 #SBATCH --job-name=grind_v3
 #SBATCH --nodes=1 --ntasks=1 --cpus-per-task=8 --mem=40G
-#SBATCH --partition=main --qos=standard --time=16:00:00
+#SBATCH --partition=main --qos=standard --time=24:00:00
 #SBATCH --comment=shape_grind --no-requeue
 #SBATCH --output=/home/kaushim07/photometry_mcmc_env/logs/grind_v3_%x_%j.out
-# usage: sbatch -J <shape>_s<k>p<p> scripts/submit/grind_v3/grind_v3.sh [--shape icq0256|icq0512|icq1024] \
+# usage: submit_allowed.sh -J <shape>_s<k>p<p> scripts/submit/grind_v3/grind_v3.sh [--shape icq0256|icq0512|icq1024] \
 #            [--checkout <dir>] [--part <p>/<n>] <slice file (one image id per line)> <gate.json> <commit>
 # Full Survey grind into $F with one DSK of the grv221108 set (default icq0256), licensed by that
 # DSK's engine gate. --checkout: worktree to run from, clean and at <commit> (default: the main
@@ -18,10 +18,12 @@
 # trace failures: $LG/failures_<slice>_<job>[_b<batch>].txt.
 # Killed between the two copies of an image: the parquet is there without its sidecar; the rerun
 # traces it again and accepts an identical parquet, else exits 4 (compare, then remove by hand).
-# A killed copy leaves <name>.tmp.<job>, which finalize_v3.py reports as a stray file.
-# Runs only on the nodes of node_guard.sh: always submit with -w <node>.
+# A killed copy leaves <name>.tmp.<job>: listed at every start and by finalize_v3.py, never counted as a
+# finished file, never deleted here (the user does that).
+# Submit with scripts/submit/submit_allowed.sh instead of sbatch (allowed nodes, at most 2 at once).
 # Exit: 0 all done, or only images without FC2 pointing missing; 2 gate refused; 4 a copy
-# failed; 5 any other image without output; 7 a /scratch access made no progress or an input is
+# failed; 5 any other image without output; 6 not enough time left for another batch: submit the same
+# slice again; 7 a /scratch access hung or stalled too often (rule in shape_common.sh) or an input is
 # unreadable: the job stopped at once and cancelled the other jobs of this grind; STOP, resubmit
 # nothing (shape_common.sh); 8 node not allowed (nothing was read).
 set -u
@@ -52,26 +54,30 @@ ids=($(grep -v '^#' $SL | sed '/^$/d' | awk -v p=${PART%/*} -v n=${PART#*/} '(NR
 [ ${#ids[@]} -gt 0 ] || { echo "no images in $SL (part $PART)"; exit 1; }
 todo=(); for id in "${ids[@]}"; do
   must 60 test -s $F/${id}_geometry.parquet && must 60 test -s $F/${id}_orientation.json && continue; todo+=($id); done
+must 60 ls $F > $L/in_F.txt; grep "\.tmp\." $L/in_F.txt > $L/left.txt \
+  && { echo "$(wc -l < $L/left.txt) leftover .tmp file(s) in $F, ignored (never counted as finished; the user deletes them):"; cat $L/left.txt; }
 echo "slice $S: ${#ids[@]} images, ${#todo[@]} to trace"
 [ ${#todo[@]} = 0 ] && { echo "nothing to do"; exit 0; }
 source ~/miniforge3/etc/profile.d/conda.sh; conda activate photomc_env
 python -c "import sys, photometry_etl.etl.geometry_engine as g; print('code:', g.__file__); sys.exit(not g.__file__.startswith(sys.argv[1] + '/src/'))" $W || { echo "wrong package"; exit 1; }
 # all raw images of this slice (~2 MB each), so every storage target it needs is tried first
 pre=(); for id in "${todo[@]}"; do pre+=($RAWS/$id.IMG); done; preflight "${pre[@]}"
-T0=$(date +%s); NB=16; RC=0; RETRY=()
+T0=$(date +%s); NB=16; RC=0; RETRY=(); TRACE_S=10800; COPY_S=3600
 # keep <id>: both outputs of an image to scratch; the local copies go only once both are there
 keep () { local p=$OUT/${1}_geometry.parquet j=$OUT/${1}_orientation.json
   put $p $F/${1}_geometry.parquet && put $j $F/${1}_orientation.json && rm -f $p $j; }
 add_line () { echo "$1" >> "$2"; }
-# 16 images took at most 5,170 s with icq0256; no result after 4 h counts as no progress (exit 7)
+# a batch took at most 5,170 s with icq0256 (icq1024: about 1.5 x the tracing); no result after TRACE_S: exit 7
 trace () { exec python -u scripts/geometry/run_geometry.py --data-root $L/data --metakernel $MK --mode DSK256 \
       --output-subdir $SUB --image-list $1 --workers 8 --registration-gate $GATE > $2 2>&1; }
 for ((b = 0; b < ${#todo[@]}; b += NB)); do
+  # a batch starts only if its worst case (tracer limit + copies) fits, so SLURM never ends the job
+  time_left $((TRACE_S + COPY_S)) || { echo "OUT OF TIME before batch $b: submit the same slice again"; RC=6; break; }
   ids=("${todo[@]:b:NB}"); lst=$L/lists/b$b.txt; : > $lst
   for id in "${ids[@]}"; do stage $RAWS/$id.IMG $RAW && stage $RAWS/$id.LBL $RAW \
     && echo $RAW/$id.IMG >> $lst || echo "$id,stage_failed" >> $FAIL; done
   t=$(date +%s)
-  if [ -s $lst ]; then must 14400 trace $lst $L/b$b.log; e=$?; else echo "no image of this batch could be staged"; continue; fi
+  if [ -s $lst ]; then once $TRACE_S trace $lst $L/b$b.log; e=$?; else echo "no image of this batch could be staged"; continue; fi
   grep "Registration gate" $L/b$b.log | cut -c1-400; tail -3 $L/b$b.log | cut -c1-400
   put $L/b$b.log $LG/batch_logs/${S}_${J}_b$b.log
   [ $e = 2 ] && { echo "GATE REFUSED the grind"; exit 2; }
@@ -90,5 +96,5 @@ T1=$(date +%s); echo "slice $S trace wall $((T1 - T0)) s for ${#todo[@]} images,
 must 60 add_line "$S $J ${#todo[@]} $((T1 - T0))" $LG/wall_s.txt
 put $FAIL $LG/failures_${S}_$J.txt || RC=4
 echo "failures:"; cat $FAIL
-[ $RC = 0 ] && grep -qv "no FC2 pointing for this image" $FAIL && RC=5
+{ [ $RC = 0 ] || [ $RC = 6 ]; } && grep -qv "no FC2 pointing for this image" $FAIL && RC=5
 echo "GRIND rc=$RC"; exit $RC
