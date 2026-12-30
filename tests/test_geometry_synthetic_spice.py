@@ -755,13 +755,37 @@ def test_code_commit_hashes_uncommitted_changes(monkeypatch: pytest.MonkeyPatch)
     assert set(ge.CODE_COMMIT_PATHS) == {"src", "scripts/geometry", "kernels"}
 
 
+GRV_DSK_SHA256 = {      # NAIF pub/naif/DAWN/kernels/dsk/dawn_vesta_grv_icq<Q>_v1.bds
+    "0256": "4633618bac42487387a921b37d72a7dc1de491da63a779b0940260178d78e512",
+    "0512": "cc48d28208a4b405687b8ee921749d9392d8c93da8d2eb6c19aa2226666c17d6",
+    "1024": "d5a8fecbfaacda6c4e036356889f80a391b6074ee730dc240842f97c3e0a342a",
+}
+
+
 def test_known_pairs_registry_is_the_grv221108_set() -> None:
-    """The only allowed production pair: SPC shape icq0256 with the grv221108 pole/PM file.
-    The 110825 DSK (sha256 b9c3c81a...) is deliberately not registered."""
-    assert set(ge.KNOWN_SHAPE_POLE_PAIRS) == {"4633618bac42487387a921b37d72a7dc1de491da63a779b0940260178d78e512"}
-    (pair,) = ge.KNOWN_SHAPE_POLE_PAIRS.values()
-    assert pair["dsk"] == "dawn_vesta_grv_icq0256_v1.bds" and pair["pck"] == "dawn_vesta_grv221108_v1.tpc"
+    """The only allowed pairs: SPC shapes icq0256 (production), icq0512 and icq1024 (the
+    shape-resolution test), each with the grv221108 pole/PM file. The 110825 DSK (sha256
+    b9c3c81a...) is deliberately not registered."""
+    assert {h: p["dsk"] for h, p in ge.KNOWN_SHAPE_POLE_PAIRS.items()} == {
+        h: f"dawn_vesta_grv_icq{q}_v1.bds" for q, h in GRV_DSK_SHA256.items()}
+    for pair in ge.KNOWN_SHAPE_POLE_PAIRS.values():
+        assert pair["pck"] == "dawn_vesta_grv221108_v1.tpc"
+        assert pair["pck_sha256"] == "bb17489f6d933124b502a3a9a5e3491a0d94ab34bb06a7addfa760bd8c681278"
     assert not any(k.startswith("b9c3c81a") for k in ge.KNOWN_SHAPE_POLE_PAIRS)
+
+
+@pytest.mark.parametrize("q", ["0512", "1024"])
+def test_shape_resolution_metakernels_differ_only_in_the_dsk(q: str) -> None:
+    """Same kernels in the same order and the same path symbols as the production metakernel;
+    only the DSK entry differs. The production default is still icq0256."""
+    kdir = ge.DEFAULT_METAKERNEL.parent
+    base = ge.text_kernel_assignments(ge.DEFAULT_METAKERNEL)
+    var = ge.text_kernel_assignments(kdir / f"dawn_vesta_grv221108_icq{q}_v1.tm")
+    assert set(base) == set(var) == {"PATH_VALUES", "PATH_SYMBOLS", "KERNELS_TO_LOAD"}
+    assert base["PATH_VALUES"] == var["PATH_VALUES"] and base["PATH_SYMBOLS"] == var["PATH_SYMBOLS"]
+    diff = [(a, b) for a, b in zip(base["KERNELS_TO_LOAD"], var["KERNELS_TO_LOAD"], strict=True) if a != b]
+    assert diff == [("$GRV/dawn_vesta_grv_icq0256_v1.bds", f"$GRV/dawn_vesta_grv_icq{q}_v1.bds")]
+    assert GRV_DSK_SHA256[q] in (kdir / f"dawn_vesta_grv221108_icq{q}_v1.tm").read_text()
 
 
 def test_text_kernel_assignments_parses_data_blocks_only(tmp_path: Path) -> None:
