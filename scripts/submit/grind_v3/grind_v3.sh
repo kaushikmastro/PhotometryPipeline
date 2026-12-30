@@ -24,8 +24,8 @@
 # Exit: 0 all done, or only images without FC2 pointing missing; 2 gate refused; 4 a copy
 # failed; 5 any other image without output; 6 not enough time left for another batch: submit the same
 # slice again; 7 a /scratch access hung or stalled too often (rule in shape_common.sh) or an input is
-# unreadable: the job stopped at once and cancelled the other jobs of this grind; STOP, resubmit
-# nothing (shape_common.sh); 8 node not allowed (nothing was read).
+# unreadable: STOP file written, pending jobs of this grind cancelled; resubmit nothing; 9 ended cleanly
+# because the STOP file exists (after the user removed it: submit the same slice again); 8 node not allowed (nothing was read).
 set -u
 M=/home/kaushim07/photometry_mcmc_env
 SHAPE=icq0256; W=$M; PART=1/1
@@ -71,7 +71,8 @@ add_line () { echo "$1" >> "$2"; }
 trace () { exec python -u scripts/geometry/run_geometry.py --data-root $L/data --metakernel $MK --mode DSK256 \
       --output-subdir $SUB --image-list $1 --workers 8 --registration-gate $GATE > $2 2>&1; }
 for ((b = 0; b < ${#todo[@]}; b += NB)); do
-  # a batch starts only if its worst case (tracer limit + copies) fits, so SLURM never ends the job
+  check_stop "before batch $b (submit the same slice again later)"
+  # a batch starts only if its worst case (tracer limit + copies + a 2 h wait for a hung process) fits, so SLURM never ends the job
   time_left $((TRACE_S + COPY_S)) || { echo "OUT OF TIME before batch $b: submit the same slice again"; RC=6; break; }
   ids=("${todo[@]:b:NB}"); lst=$L/lists/b$b.txt; : > $lst
   for id in "${ids[@]}"; do stage $RAWS/$id.IMG $RAW && stage $RAWS/$id.LBL $RAW \

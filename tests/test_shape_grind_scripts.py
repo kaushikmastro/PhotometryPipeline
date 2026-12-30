@@ -25,7 +25,8 @@ _spec.loader.exec_module(cp)
 def sh(body: str, shape: str = "icq0256", w: Path = ROOT, **env) -> subprocess.CompletedProcess:
     return subprocess.run(["bash", "-uc", f". {COMMON}\n{body}"], capture_output=True, text=True, timeout=60,
                           env={**os.environ, "SHAPE": shape, "W": str(w), "RETRY_SLEEP": "0", "KILL_WAIT": "1",
-                               "STALL_LOG": "/dev/null", "SLURM_JOB_END_TIME": "", **env})
+                               "STALL_LOG": "/dev/null", "SLURM_JOB_END_TIME": "", "HANG_WAIT": "1",
+                               "HOLD_END": "9999999999", "STOP_FILE": "/dev/null/no_stop", **env})
 
 
 @pytest.mark.parametrize("shape", MK)
@@ -101,7 +102,8 @@ def test_guard_node(host, running, nodes, ok):
     stubs = (f"hostname () {{ echo {host}; }}\nsqueue () {{ echo '{running}'; }}\n"
              "scontrol () { echo c014; echo c020; }\n")
     r = subprocess.run(["bash", "-uc", f"{stubs}. {COMMON}\nguard_node; echo REACHED"], capture_output=True, text=True,
-                       timeout=60, env={**os.environ, "SHAPE": "icq0256", "W": str(ROOT), "GRIND_NODES": nodes or ""})
+                       timeout=60, env={**os.environ, "SHAPE": "icq0256", "W": str(ROOT), "GRIND_NODES": nodes or "",
+                                        "STOP_FILE": "/dev/null/no_stop"})
     assert ("REACHED" in r.stdout) is ok and r.returncode == (0 if ok else 8), r.stdout + r.stderr
 
 
@@ -125,7 +127,7 @@ def test_allowed_nodes_are_the_even_nodes_of_the_probe():
     ("1|a|RUNNING|c020|(null)\n2|b|PENDING||(null)", "", False),              # b may start elsewhere
     ("1|a|PENDING||(null)\n2|b|PENDING||afterok:1", "", True),                # b follows a
     ("1|a|RUNNING|c020|(null)\n2|b|RUNNING|c014|(null)", "-d afterok:1", True),
-    ("", "-w c019", False), ("", "-w c010", False), ("", "-x c020", False),
+    ("", "-w c019", False), ("", "-w c010", False), ("", "-x c020", False), ("", "-xc020", False),
     ("1|a|CONFIGURING|c020|(null)\n2|b|COMPLETING|c014|(null)", "", False),
 ])
 def test_submit_allowed_checks_the_queue_and_excludes_all_other_nodes(tmp_path, queue, args, ok):
@@ -136,7 +138,8 @@ def test_submit_allowed_checks_the_queue_and_excludes_all_other_nodes(tmp_path, 
         (tmp_path / name).chmod(0o755)
     r = subprocess.run(["bash", str(ROOT / "scripts/submit/submit_allowed.sh"), *args.split(), "-J", "x", "j.sh", "-d", "k"],
                        capture_output=True, text=True, timeout=60,
-                       env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "GRIND_NODES": ""})
+                       env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "GRIND_NODES": "",
+                            "STOP_FILE": "/dev/null/no_stop"})
     assert r.returncode == (0 if ok else 1), r.stdout + r.stderr
     sent = [ln for ln in r.stdout.splitlines() if ln.startswith("SBATCH")]
     want = " ".join(["SBATCH --exclude=c007,c010,c019", *args.split(), "-J x j.sh -d k"])
@@ -153,10 +156,14 @@ def test_job_scripts_check_the_node_before_touching_scratch(script):
 
 
 # ---- /scratch accesses that time out (rule in shape_common.sh) ------------------------------------
-# Every time limit becomes 1 s; squeue/scancel are stubs, so a test can never cancel a real job.
+# Every time limit becomes 1 s, the 2 h wait 1 s and the hold ends at once unless a test sets HOLD_END; squeue/scancel are stubs, so a test can never cancel a real job.
 FAST = 'eval "real_$(declare -f run_to)"; run_to () { shift; real_run_to 1 "$@"; }\n'
 UNKILLABLE = 'kill () { [ "$1" = -9 ] || builtin kill "$@"; }\n'      # kill -9 has no effect
-QUEUE = "7 shape_grind\n8 shape_grind\n9 (null)\n10 other\n11 shape_grind\n"
+QUEUE = ("7 RUNNING shape_grind\n8 PENDING shape_grind\n9 RUNNING (null)\n10 PENDING other\n"
+         "11 RUNNING shape_grind\n12 PENDING shape_grind\n")
+CANCELLED = "--state=PENDING 8 12"                                    # never 11: it is running
+SUBMIT_FILES = [ROOT / "scripts/submit" / f for f in ("shape_common.sh", "node_guard.sh", "submit_allowed.sh", "submit_engine_gate.sh",
+                "submit_crater_check.sh")] + [f for x in ("*.sh", "*.py") for f in (ROOT / "scripts/submit/grind_v3").glob(x)]
 
 
 def hang(tmp_path: Path, body: str, job: str = "7", killable: bool = False,
@@ -170,7 +177,7 @@ def hang(tmp_path: Path, body: str, job: str = "7", killable: bool = False,
         (b / c).write_text(f"""#!/bin/bash
 PATH=/usr/bin:/bin; n=$(grep -cxF "{c} $*" {tmp_path}/calls); k=$(grep -o 'STALL[0-9]' <<< "$*" | head -1)
 case "$*" in *HANG*) h=1;; *DONE*) h=; [ $n = 0 ] && {{ {c} "$@"; h=1; }};; *) h=; [ -n "$k" ] && [ $n -lt ${{k#STALL}} ] && h=1;; esac
-[ "$h" ] && {{ echo "{c} $*" >> {tmp_path}/calls; exec sleep 20 > /dev/null 2>&1; }}
+[ "$h" ] && {{ echo "{c} $*" >> {tmp_path}/calls; exec sleep ${{HANG_S:-20}} > /dev/null 2>&1; }}
 exec {c} "$@"
 """)
     (tmp_path / "queue").write_text(QUEUE)
@@ -180,7 +187,8 @@ exec {c} "$@"
         f.chmod(0o755)
     (tmp_path / "calls").write_text("")
     r = sh(FAST + ("" if killable else UNKILLABLE) + body,
-           **{"PATH": f"{b}:{os.environ['PATH']}", "SLURM_JOB_ID": job, "STALL_LOG": str(tmp_path / "stalls"), **env})
+           **{"PATH": f"{b}:{os.environ['PATH']}", "SLURM_JOB_ID": job, "STALL_LOG": str(tmp_path / "stalls"),
+              "STOP_FILE": str(tmp_path / "STOP"), **env})
     r.stdout += r.stderr                                          # STOP goes to stderr (the job log)
     done = tmp_path / "cancelled"
     return r, (tmp_path / "calls").read_text().splitlines(), done.read_text().strip() if done.exists() else ""
@@ -209,7 +217,7 @@ def test_an_unkillable_hang_stops_everything_after_one_try(tmp_path, body, comma
     assert len(calls) == 1 and calls[0].startswith(command), calls
     stop = [ln for ln in r.stdout.splitlines() if ln.startswith("STOP")]
     assert len(stop) == 1 and "still alive" in stop[0] and "/HANG" in stop[0]   # the file is named
-    assert cancelled == "8 11"                                    # not this job, not other work
+    assert cancelled == CANCELLED                                    # not this job, not other work
 
 
 @pytest.mark.parametrize("n", [1, 2])
@@ -235,7 +243,7 @@ def test_the_third_stall_of_one_access_stops_everything(tmp_path):
     (tmp_path / "STALL3").write_text("x")
     r, calls, cancelled = hang(tmp_path, f"stage {tmp_path}/STALL3 {tmp_path}/bin; echo NEXT", killable=True)
     assert r.returncode == 7 and "NEXT" not in r.stdout and "stalled 3 times" in r.stdout, r.stdout
-    assert len(calls) == 3 and cancelled == "8 11"                # 1 try + 2 retries
+    assert len(calls) == 3 and cancelled == CANCELLED                # 1 try + 2 retries
 
 
 def test_a_stall_log_that_cannot_be_written_stops_everything(tmp_path):
@@ -244,7 +252,7 @@ def test_a_stall_log_that_cannot_be_written_stops_everything(tmp_path):
     r, calls, cancelled = hang(tmp_path, f"stage {tmp_path}/STALL1 {tmp_path}/bin; echo NEXT", killable=True,
                                STALL_LOG=str(tmp_path / "missing" / "stalls"))
     assert r.returncode == 7 and "NEXT" not in r.stdout and "cannot write" in r.stdout, r.stdout
-    assert len(calls) == 1 and cancelled == "8 11"
+    assert len(calls) == 1 and cancelled == CANCELLED
 
 
 @pytest.mark.parametrize("src, dst, ok", [(True, False, True), (False, True, True),       # moved now / by a killed try
@@ -273,7 +281,7 @@ def test_three_stalled_files_in_a_row_stop_everything(tmp_path, order, rc):
     r, calls, cancelled = hang(tmp_path, body, killable=True)
     assert r.returncode == rc and ("END" in r.stdout) is (rc == 0), r.stdout
     if rc:
-        assert "3 stalled files in a row" in r.stdout and cancelled == "8 11"
+        assert "3 stalled files in a row" in r.stdout and cancelled == CANCELLED
         assert [Path(c.split()[1]).name[0] for c in calls] == ["a", "b", "c"]     # d is not touched
         assert not (tmp_path / "out" / "c_STALL1").exists()
     else:
@@ -290,7 +298,7 @@ def test_more_than_ten_stalled_files_in_an_hour_stop_everything(tmp_path, recent
     (tmp_path / "STALL1").write_text("x")
     r, _, cancelled = hang(tmp_path, f"stage {tmp_path}/STALL1 {tmp_path}/bin; echo NEXT", killable=True)
     assert r.returncode == rc and ("NEXT" in r.stdout) is (rc == 0), r.stdout
-    assert ("11 stalled files in one hour" in r.stdout) is (rc == 7) and cancelled == ("8 11" if rc else "")
+    assert ("11 stalled files in one hour" in r.stdout) is (rc == 7) and cancelled == (CANCELLED if rc else "")
 
 
 def test_a_rename_that_was_done_before_it_stalled_is_accepted(tmp_path):
@@ -320,30 +328,157 @@ def test_a_process_that_dies_within_the_wait_is_a_stall(tmp_path):
     assert r.returncode == 0 and "NEXT rc=0" in r.stdout and len(calls) == 1, r.stdout
 
 
-def test_the_wait_after_kill_is_60_s_and_the_grind_limits_fit_the_job_time():
-    assert sh('echo "$KILL_WAIT"', KILL_WAIT="").stdout.strip() == "60"
+def test_the_waits_are_60_s_and_2_h():
+    r = sh('echo "$KILL_WAIT $HANG_WAIT $END_MARGIN $HOLD_END $STOP_FILE"', KILL_WAIT="", HANG_WAIT="", HOLD_END="", STOP_FILE="")
+    assert r.stdout.split() == ["60", "7200", "600", "120", "/home/kaushim07/photometry_mcmc_env/logs/STOP_shape_grind"]
+
+
+# seconds of worst-case work before the last access, and the limit of that access
+WORK = {"submit_engine_gate.sh": (2 * 10800 + 3 * 1800, 300), "submit_crater_check.sh": (3600, 1800),
+        "grind_v3/grind_v3.sh": (13698 * 2.09, 10800 + 3600),     # slowest slice of Dec 27 x icq1024/icq0256, then a batch
+        "grind_v3/finalize_v3.sh": (3000, 300), "grind_v3/cubes_v3.sh": (3600 + 3 * 3600, 3600)}
+
+
+@pytest.mark.parametrize("script", WORK)
+def test_the_job_times_fit_with_the_2_h_wait(script):
+    """Worst-case work, one full 2 h wait on the way, then a last access that needs its limit, the kill, 2 h and 600 s."""
+    import re
+
+    text = (ROOT / "scripts/submit" / script).read_text()
+    h = int(re.search(r"--time=(\d+):00:00", text)[1]) * 3600
+    work, last = WORK[script]
+    assert h >= work + 7200 + last + 60 + 7200 + 600
+    limits = [int(x) for x in re.findall(r"once (\d+) python", text)]
+    assert not limits or max(limits) <= max(work, last)
+
+
+def test_a_grind_batch_starts_only_if_it_can_finish():
     import re
 
     text = (ROOT / "scripts/submit/grind_v3/grind_v3.sh").read_text()
-    h = int(re.search(r"--time=(\d+):00:00", text)[1]) * 3600
     trace, copy = (int(re.search(rf"{k}=(\d+)", text)[1]) for k in ("TRACE_S", "COPY_S"))
-    slowest = 5170 * 1.5                                          # icq0256, Dec 27; icq1024 traces 1.5 x longer
-    assert trace > slowest and h > slowest + trace + copy
-    loop = text[text.index("for ((b = 0;"):]                      # checked before every batch, before its first access
-    assert loop.index("time_left $((TRACE_S + COPY_S)) ||") < loop.index("stage $RAWS")
-    gate = (ROOT / "scripts/submit/submit_engine_gate.sh").read_text()
-    limits = [int(x) for x in re.findall(r"once (\d+) python", gate)]
-    assert int(re.search(r"--time=(\d+):00:00", gate)[1]) * 3600 > limits[0] + sum(limits[:-1])   # 2 batches + checks
+    assert (trace, copy) == (10800, 3600) and trace > 5170 * 1.5  # slowest icq0256 batch, Dec 27
+    loop = text[text.index("for ((b = 0;"):]                      # before every batch: STOP file, time, first access
+    assert loop.index("check_stop") < loop.index("time_left $((TRACE_S + COPY_S)) ||") < loop.index("stage $RAWS")
+
+
+# ---- the process survives the kill: wait 2 h, then hold the job ------------------------------------
+def test_a_slow_stall_is_waited_for_and_then_retried(tmp_path):
+    """kill -9 has no effect, the process ends by itself after 6 s, within HANG_WAIT: a stall, not a hang."""
+    (tmp_path / "STALL1").write_text("content")
+    (tmp_path / "out").mkdir()
+    t = time.monotonic()
+    r, calls, cancelled = hang(tmp_path, f"_same_size () {{ :; }}\nstage {tmp_path}/STALL1 {tmp_path}/out; echo NEXT rc=$?",
+                               HANG_S="6", HANG_WAIT="40")
+    assert r.returncode == 0 and "NEXT rc=0" in r.stdout and "STOP" not in r.stdout, r.stdout
+    assert time.monotonic() - t > 5.5 and (tmp_path / "out" / "STALL1").read_text() == "content"
+    assert len(calls) == 1 and stalls(tmp_path) == ["slow", "first"]
+    assert cancelled == "" and not (tmp_path / "STOP").exists()
+
+
+def test_a_real_hang_holds_the_job_until_the_process_is_gone(tmp_path):
+    t = time.monotonic()
+    r, calls, cancelled = hang(tmp_path, f"(sleep 7; ls {tmp_path} > {tmp_path}/at7; cat {tmp_path}/cancelled >> {tmp_path}/at7) > /dev/null 2>&1 &\n"
+                               "stage /x/HANG /x; echo NEXT", HANG_S="14", HOLD_END="120")
+    assert r.returncode == 7 and "NEXT" not in r.stdout and len(calls) == 1, r.stdout
+    assert time.monotonic() - t > 13.5                            # not before the process ended
+    out = r.stdout
+    assert out.index("STOP on ") < out.index("HOLDING this job") < out.index("the hung process is gone: leaving")
+    at7 = (tmp_path / "at7").read_text()                          # STOP file and cancelling come before the hold
+    assert "STOP\n" in at7 and CANCELLED in at7 and cancelled == CANCELLED
+    stop = (tmp_path / "STOP").read_text()
+    assert "job 7" in stop and "/x/HANG" in stop and "still alive" in stop
+
+
+def test_the_hold_ends_when_the_job_time_is_nearly_up(tmp_path):
+    t = time.monotonic()
+    r, _, _ = hang(tmp_path, "stage /x/HANG /x; echo NEXT", HANG_S="40", HOLD_END="890",
+                   SLURM_JOB_END_TIME=str(int(time.time()) + 905))
+    assert r.returncode == 7 and "HOLDING" in r.stdout and "STILL ALIVE: leaving now" in r.stdout, r.stdout
+    assert 13 < time.monotonic() - t < 35
+
+
+def test_a_running_job_is_never_cancelled(tmp_path):
+    r, _, cancelled = hang(tmp_path, "squeue () { printf '7 RUNNING shape_grind\\n11 RUNNING shape_grind\\n13 COMPLETING shape_grind\\n'; }\n"
+                           "stage /x/HANG /x")
+    assert r.returncode == 7 and cancelled == "" and "no pending job" in r.stdout
+    used = [ln.strip() for f in SUBMIT_FILES for ln in f.read_text().splitlines()
+            if "scancel" in ln and not ln.startswith("#")]
+    assert len(used) == 1 and "scancel --state=PENDING $ids" in used[0], used
+
+
+# ---- the STOP file --------------------------------------------------------------------------------
+@pytest.mark.parametrize("second", ["stage {t}/b {t}/out", "put {t}/b {t}/out/b", "sha {t}/b; echo $SHA > {t}/out/b",
+                                    "must 60 cp {t}/b {t}/out/b", "once 60 cp {t}/b {t}/out/b"])
+def test_the_stop_file_ends_a_running_job_before_the_next_copy(tmp_path, second):
+    for n in ("a", "b"):
+        (tmp_path / n).write_text(n)
+    (tmp_path / "out").mkdir()
+    r, calls, cancelled = hang(tmp_path, f"put {tmp_path}/a {tmp_path}/out/a\necho 'job 8: why' > $STOP_FILE\n"
+                               + second.replace("{t}", str(tmp_path)) + "\necho NEXT", killable=True)
+    assert r.returncode == 9 and "NEXT" not in r.stdout and "job 8: why" in r.stdout, r.stdout
+    assert [p.name for p in (tmp_path / "out").iterdir()] == ["a"]                   # a complete, b not begun
+    assert cancelled == "" and (tmp_path / "STOP").read_text() == "job 8: why\n"
+
+
+def test_the_stop_file_is_seen_after_a_stall_instead_of_a_retry(tmp_path):
+    (tmp_path / "STALL1").write_text("x")
+    r, calls, _ = hang(tmp_path, f"(sleep 3; echo y > $STOP_FILE) &\nstage {tmp_path}/STALL1 {tmp_path}/bin; echo NEXT",
+                       HANG_S="6", HANG_WAIT="40")
+    assert r.returncode == 9 and "NEXT" not in r.stdout and len(calls) == 1 and stalls(tmp_path) == ["slow", "first"], r.stdout
+
+
+@pytest.mark.parametrize("script", ["submit_engine_gate.sh", "submit_crater_check.sh", "grind_v3/grind_v3.sh",
+                                    "grind_v3/finalize_v3.sh", "grind_v3/cubes_v3.sh"])
+def test_no_job_starts_while_the_stop_file_exists(tmp_path, script):
+    """The whole job script, with real arguments; hostname and squeue would allow the node."""
+    (tmp_path / "STOP").write_text("why\n")
+    (tmp_path / "f").write_text("I01\n")
+    for name, body in (("hostname", "echo c020"), ("squeue", "echo c020"), ("mkdir", f"echo mkdir >> {tmp_path}/touched")):
+        (tmp_path / name).write_text(f"#!/bin/bash\n{body}\n")
+        (tmp_path / name).chmod(0o755)
+    f = str(tmp_path / "f")
+    args = {"submit_engine_gate.sh": ["--checkout", str(ROOT), "n", "survey", f], "grind_v3/grind_v3.sh": ["--checkout", str(ROOT), f, f, "c"],
+            "submit_crater_check.sh": ["--checkout", str(ROOT), "/x", "/x", "/x/o", "survey"]}.get(script, ["--checkout", str(ROOT), "c"])
+    r = subprocess.run(["bash", str(ROOT / "scripts/submit" / script), *args], capture_output=True, text=True, timeout=60,
+                       env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "GRIND_NODES": "", "SLURM_JOB_ID": "7",
+                            "STOP_FILE": str(tmp_path / "STOP")})
+    assert r.returncode == 9 and "nothing was read" in r.stderr and not (tmp_path / "touched").exists(), r.stdout + r.stderr
+
+
+def test_nothing_is_submitted_while_the_stop_file_exists(tmp_path):
+    (tmp_path / "STOP").write_text("why\n")
+    for name in ("sbatch", "squeue"):
+        (tmp_path / name).write_text(f"#!/bin/bash\necho {name} >> {tmp_path}/called\n")
+        (tmp_path / name).chmod(0o755)
+    r = subprocess.run(["bash", str(ROOT / "scripts/submit/submit_allowed.sh"), "j.sh"], capture_output=True, text=True, timeout=60,
+                       env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "STOP_FILE": str(tmp_path / "STOP")})
+    assert r.returncode == 9 and "why" in r.stderr and not (tmp_path / "called").exists()
+
+
+def test_no_script_removes_the_stop_file():
+    """Only the user does. It is written in one place, by appending."""
+    import re
+
+    lines = [ln for f in SUBMIT_FILES for ln in f.read_text().splitlines()
+             if re.search(r"STOP_FILE|STOP_shape_grind", ln) and not ln.lstrip().startswith("#")]
+    assert not [ln for ln in lines if re.search(r"\b(rm|mv|unlink)\b|[^>]> ?\"?\$\{?STOP_FILE", ln)]
+    assert len([ln for ln in lines if '>> "$STOP_FILE"' in ln]) == 1
+
+
+def test_a_stop_file_that_cannot_be_written_is_reported(tmp_path):
+    r, _, cancelled = hang(tmp_path, "stage /x/HANG /x", STOP_FILE=str(tmp_path / "missing" / "STOP"))
+    assert r.returncode == 7 and "CANNOT WRITE" in r.stdout and cancelled == CANCELLED
 
 
 def test_the_tracer_and_the_checks_are_not_retried(tmp_path):
     r, calls, cancelled = hang(tmp_path, "once 60 cp /x/HANG /x; echo NEXT", killable=True)
-    assert r.returncode == 7 and "NEXT" not in r.stdout and len(calls) == 1 and cancelled == "8 11"
+    assert r.returncode == 7 and "NEXT" not in r.stdout and len(calls) == 1 and cancelled == CANCELLED
 
 
-@pytest.mark.parametrize("left, rc", [(100, 6), (400, 0)])
+@pytest.mark.parametrize("left, rc", [(600, 6), (800, 0)])
 def test_the_job_stops_itself_before_slurm_does(tmp_path, left, rc):
-    """An access starts only if limit + kill time + 60 s are left (here 60 + 1 + 60 s)."""
+    """An access starts only if limit + kill time + hang wait + 600 s are left (here 60 + 1 + 1 + 600 s)."""
     r, _, cancelled = hang(tmp_path, f"must 60 touch {tmp_path}/touched; echo NEXT",
                            SLURM_JOB_END_TIME=str(int(time.time()) + left))
     assert r.returncode == rc and (tmp_path / "touched").exists() is (rc == 0) and cancelled == ""

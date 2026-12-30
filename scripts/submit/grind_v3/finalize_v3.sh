@@ -1,11 +1,11 @@
 #!/bin/bash
 #SBATCH --job-name=finalize_v3 --nodes=1 --ntasks=1 --cpus-per-task=2 --mem=8G
-#SBATCH --partition=main --qos=standard --time=01:30:00
+#SBATCH --partition=main --qos=standard --time=06:00:00
 #SBATCH --comment=shape_grind --no-requeue
 #SBATCH --output=/home/kaushim07/photometry_mcmc_env/logs/%x_%j.out
 # usage: submit_allowed.sh -J finalize_<shape> scripts/submit/grind_v3/finalize_v3.sh --shape icq0512|icq1024 [--checkout <dir>] <commit>
 # (icq0256 was finalized on Dec 28 2026; the output folder must not exist, so it is refused.)
-# Exit 7: a hung /scratch access: STOP, submit nothing; 6: out of time (shape_common.sh).
+# Exit 7: a hung /scratch access: STOP, submit nothing; 9: STOP file exists; 6: out of time (shape_common.sh).
 # Same 40 crater images as icq0256; status changes against the icq0256 manifest are listed.
 set -u
 M=/home/kaushim07/photometry_mcmc_env; SHAPE=icq0256; W=$M

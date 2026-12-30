@@ -19,7 +19,8 @@
 # Outputs: outputs/engine_gate/<name>/, copied to $R/<name>_outputs. Geometry: $R/<name>/.
 # Nothing existing is overwritten (checked before tracing).
 # Exit 3 if the crater gate fails or check_registration's verdict is STOP or inconclusive.
-# Exit 7: a /scratch access hung or stalled too often, or a kernel is unreadable: STOP, submit nothing; 6: out of
+# Exit 7: a /scratch access hung or stalled too often, or a kernel is unreadable: STOP file written, submit nothing;
+# 9: the STOP file exists, ended cleanly; 6: out of
 # time (shape_common.sh). Submit with submit_allowed.sh (allowed nodes, at most 2 at once).
 set -u
 M=/home/kaushim07/photometry_mcmc_env

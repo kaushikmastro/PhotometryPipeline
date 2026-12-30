@@ -1,6 +1,6 @@
 #!/bin/bash
 #SBATCH --job-name=cubes_v3 --nodes=1 --ntasks=1 --cpus-per-task=16 --mem=110G
-#SBATCH --partition=main --qos=standard --time=08:00:00
+#SBATCH --partition=main --qos=standard --time=12:00:00
 #SBATCH --comment=shape_grind --no-requeue
 #SBATCH --output=/home/kaushim07/photometry_mcmc_env/logs/%x_%j.out
 # usage: submit_allowed.sh -J cubes_<shape> scripts/submit/grind_v3/cubes_v3.sh --shape icq0512|icq1024 [--checkout <dir>] [<image list csv>]

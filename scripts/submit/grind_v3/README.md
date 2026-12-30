@@ -20,12 +20,16 @@ use) more than 2 nodes, and lets SLURM take whichever of the 11 allowed even nod
 free first; the job checks both again when it starts (exit 8). Reason: on Dec 30 2026 the odd-numbered nodes
 hung on Lustre OSTs 18-23, and SLURM drains the node of a job with a hung access.
 
-An access to `/scratch` that exceeds its limit is killed. Process gone within 60 s: a stall, logged in
-`logs/scratch_stalls.txt` and tried again, at most twice. Process still alive, 3 stalled files in a row, more
-than 10 in an hour over all jobs, or a third stall of the same access: exit 7, which names the file and
-cancels the other jobs of these scripts (`--comment=shape_grind`). After exit 7 submit nothing; tell the user.
-The tracer (3 h per batch) and the checks (0.5-1 h) are not retried: exit 7.
-Exit 6: not enough of the job's time is left to stop the next step before SLURM does; submit the same slice
+An access to `/scratch` that exceeds its limit is killed. The job then waits up to 2 h for the process to end
+(leaving earlier makes SLURM drain the node). Ended: a stall, logged in `logs/scratch_stalls.txt` and tried again, at
+most twice. A real hang (still alive after 2 h), 3 stalled files in a row, more than 10 in an hour over all jobs, or a
+third stall of the same access stops the grind: the job writes the STOP file `logs/STOP_shape_grind` (main checkout),
+cancels the PENDING jobs of these scripts (`--comment=shape_grind`), prints STOP with the file name, holds until the
+hung process is gone or its time is nearly up, and exits 7. Running jobs are never cancelled: they see the STOP file
+before their next file, batch or program and end by themselves (exit 9; NFS may show it up to about a minute late).
+While the STOP file exists nothing can be submitted and no job starts. Only the user removes it.
+The tracer (3 h per batch) and the checks (0.5-1 h) are not retried: exit 7, with STOP file.
+Exit 6: not enough of the job's time is left for the next step, a 2 h wait and the stop before SLURM ends it; submit the same slice
 again. `--no-requeue`: SLURM never restarts a job by itself. `.tmp` files of killed copies are listed and
 ignored, never counted as finished and never deleted by the scripts.
 
