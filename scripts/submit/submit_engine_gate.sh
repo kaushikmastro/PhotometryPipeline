@@ -2,6 +2,7 @@
 #SBATCH --job-name=engine_gate
 #SBATCH --nodes=1 --ntasks=1 --cpus-per-task=4 --mem=24G
 #SBATCH --partition=main --qos=standard --time=06:00:00
+#SBATCH --comment=shape_grind --no-requeue
 #SBATCH --output=/home/kaushim07/photometry_mcmc_env/logs/engine_gate_%x_%j.out
 # usage: sbatch -J gate_<name> scripts/submit/submit_engine_gate.sh [--shape icq0256|icq0512|icq1024] \
 #            [--checkout <dir>] <name> <phase> <images file> [<reference geometry dir> ...]
@@ -10,7 +11,7 @@
 # Registration gate of the geometry engine itself (CLAUDE.md "Registration gate"): trace the
 # images with the production entry point run_geometry.py (mode DSK256, the shape's fixed
 # metakernel, see shape_common.sh; the phase table's column direction, no overrides), in
-# pilot batches of <= 10 images; copy the geometry to scratch at once; then
+# pilot batches of <= 10 images; then the checks, then the copy to scratch:
 #   survey: check_registration.py (median shift + common rotation, the pass rule),
 #           crater_check.py on the 5 fixed gate images (gate JSON that can license a grind),
 #           per-pixel i/e change vs each reference geometry dir (e.g. the variant-e traces);
@@ -18,6 +19,7 @@
 # Outputs: outputs/engine_gate/<name>/, copied to $R/<name>_outputs. Geometry: $R/<name>/.
 # Nothing existing is overwritten (checked before tracing).
 # Exit 3 if the crater gate fails or check_registration's verdict is STOP or inconclusive.
+# Exit 7: a /scratch access made no progress or a kernel is unreadable: STOP, resubmit nothing (shape_common.sh).
 set -u
 M=/home/kaushim07/photometry_mcmc_env
 SHAPE=icq0256; W=$M
@@ -33,27 +35,27 @@ D=/scratch/kaushim07/vesta_data
 R=$D/geometry/engine_gate_grv221108
 O=$M/outputs/engine_gate/$N
 for p in $O $R/$N $R/$N.partial $R/${N}_outputs; do
-  [ -e $p ] && { echo "$p exists; use a new name (no overwrite)"; exit 1; }
+  must 60 test -e $p && { echo "$p exists; use a new name (no overwrite)"; exit 1; }
 done
-mkdir -p $R $O
+must 60 mkdir -p $R $O || { echo "cannot create $R or $O"; exit 1; }
 IMGS=$(grep -v '^#' $LIST | cut -d, -f1 | sed '/^$/d' | tr '\n' ' ')
 NIMG=$(echo $IMGS | wc -w)
 echo "phase $PH, $NIMG images: $IMGS"
 L=${TMPDIR:-/tmp}/engine_gate_$SLURM_JOB_ID; RAW=$L/data/calibrated_raw_images/$PH
 mkdir -p $RAW $L/lists
 # copy a directory tree to scratch file by file (a single cp -r hung on Lustre, job 27117453)
-tocopy () { local s=$1 d=$2 f; mkdir -p "$d" || return 1
+tocopy () { local s=$1 d=$2 f; must 60 mkdir -p "$d" || return 1
   for f in $(cd "$s" && find . -type f | sort); do put "$s/$f" "$d/${f#./}" || return 1; done; }
 for id in $IMGS; do for e in IMG LBL; do stage $D/calibrated_raw_images/$PH/$id.$e $RAW || exit 1; done; done
 source ~/miniforge3/etc/profile.d/conda.sh; conda activate photomc_env
-preflight $D/calibrated_raw_images/$PH/${IMGS%% *}.IMG
+preflight $D/calibrated_raw_images/$PH/${IMGS%% *}.IMG $D/dtm/dawn_vesta_SPG20160901.tpc   # the latter: read by check_registration.py
 # pilot batches of <= 10; run_geometry counts the images already in the output dir too, so the
 # 20 Survey images pass ungated only because they are the fixed PILOT_IMAGES set
 i=0; for id in $IMGS; do echo $RAW/$id.IMG >> $L/lists/batch_$((i / 10)).txt; i=$((i + 1)); done
 T0=$(date +%s)
 for b in $L/lists/batch_*.txt; do
   t=$(date +%s)
-  python -u scripts/geometry/run_geometry.py --data-root $L/data --metakernel $MK --mode DSK256 \
+  must 10800 python -u scripts/geometry/run_geometry.py --data-root $L/data --metakernel $MK --mode DSK256 \
       --output-subdir geometry/gate --image-list $b --workers 4; e=$?
   [ $e = 2 ] && { echo "GATE REFUSED this pilot ($b): more than 10 images outside the phase's PILOT_IMAGES; stopping"; exit 2; }
   [ $e = 0 ] || { echo "TRACE FAILED ($b)"; RC_T=1; }
@@ -62,29 +64,30 @@ done
 T1=$(date +%s); echo "trace wall time $((T1 - T0)) s for $NIMG images, 4 workers"
 G=$L/data/geometry/gate/$PH
 cp $L/data/geometry/gate/orientation_manifest.csv $O/ 2>/dev/null
-# keep the geometry first (new directory only): a later stall must not lose it
-tocopy $L/data/geometry/gate $R/$N.partial && mv $R/$N.partial $R/$N \
-  && echo "copied to $R/$N" || { echo "COPY TO SCRATCH FAILED: $R/$N.partial incomplete"; RC_T=4; }
 echo "$((T1 - T0)) $NIMG 4" > $O/trace_wall_s_nimg_workers.txt
 RC=${RC_T:-0}
 if [ "$PH" = survey ]; then
-  python -u scripts/diagnostics/check_registration.py --catalog $M/outputs/pole_check/catalog.csv \
+  must 3600 python -u scripts/diagnostics/check_registration.py --catalog $M/outputs/pole_check/catalog.csv \
       --raw-dir $RAW --geometry-dir $G --metakernel $MK --images $IMGS --output-dir $O/check \
       || { echo "CHECK FAILED"; RC=1; }
   V=$(python -c "import json, sys; print(json.load(open(sys.argv[1]))['decision']['verdict'])" $O/check/fit.json)
   echo "check_registration verdict: $V"
   case "$V" in "pole fine"|"fine for 1-deg maps"*) ;; *) RC=3;; esac
-  python -u scripts/diagnostics/crater_check.py --geometry-dir $G --raw-dir $RAW --phase survey \
+  must 3600 python -u scripts/diagnostics/crater_check.py --geometry-dir $G --raw-dir $RAW --phase survey \
       --output $O/survey_gate.json; CG=$?; echo "crater gate exit $CG (0 PASS, 3 FAIL)"; [ $CG = 0 ] || RC=3
   for ref in $REFS; do
     nm=$(basename $(dirname $ref))_$(basename $ref)
-    have=""; for id in $IMGS; do [ -f $ref/${id}_geometry.parquet ] && have="$have $id"; done
-    [ -n "$have" ] && python -u scripts/diagnostics/pole_retrace.py compare --images $have --v2-dir $ref \
+    have=""; for id in $IMGS; do must 60 test -f $ref/${id}_geometry.parquet && have="$have $id"; done
+    [ -n "$have" ] && must 3600 python -u scripts/diagnostics/pole_retrace.py compare --images $have --v2-dir $ref \
         --variant-dir $G --output $O/delta_ie_vs_$nm.csv
   done
 else
-  python -u scripts/diagnostics/crater_check.py --geometry-dir $G --raw-dir $RAW --images $IMGS \
+  must 3600 python -u scripts/diagnostics/crater_check.py --geometry-dir $G --raw-dir $RAW --images $IMGS \
       --output $O/crater_${PH}.json; CG=$?; echo "crater check exit $CG (0 PASS, 3 FAIL)"; [ $CG = 0 ] || RC=3
 fi
+# after the checks, so that a stall here cannot lose their results. After exit 7 a PASS JSON is not a
+# finished gate.
+tocopy $L/data/geometry/gate $R/$N.partial && must 60 mv $R/$N.partial $R/$N \
+  && echo "copied to $R/$N" || { echo "COPY TO SCRATCH FAILED: $R/$N.partial incomplete"; [ $RC = 0 ] && RC=4; }
 tocopy $O $R/${N}_outputs && echo "outputs copied to $R/${N}_outputs" || { echo "COPY OF THE OUTPUTS FAILED"; [ $RC = 0 ] && RC=4; }
 exit $RC

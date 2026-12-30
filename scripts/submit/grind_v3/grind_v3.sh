@@ -2,6 +2,7 @@
 #SBATCH --job-name=grind_v3
 #SBATCH --nodes=1 --ntasks=1 --cpus-per-task=8 --mem=40G
 #SBATCH --partition=main --qos=standard --time=16:00:00
+#SBATCH --comment=shape_grind --no-requeue
 #SBATCH --output=/home/kaushim07/photometry_mcmc_env/logs/grind_v3_%x_%j.out
 # usage: sbatch -J <shape>_s<k>p<p> scripts/submit/grind_v3/grind_v3.sh [--shape icq0256|icq0512|icq1024] \
 #            [--checkout <dir>] [--part <p>/<n>] <slice file (one image id per line)> <gate.json> <commit>
@@ -20,8 +21,9 @@
 # A killed copy leaves <name>.tmp.<job>, which finalize_v3.py reports as a stray file.
 # Runs only on the nodes of node_guard.sh: always submit with -w <node>.
 # Exit: 0 all done, or only images without FC2 pointing missing; 2 gate refused; 4 a copy
-# failed; 5 any other image without output; 7 kernels or raw images unreadable
-# (STOP, do not resubmit: see preflight); 8 node not allowed (nothing was read).
+# failed; 5 any other image without output; 7 a /scratch access made no progress or an input is
+# unreadable: the job stopped at once and cancelled the other jobs of this grind; STOP, resubmit
+# nothing (shape_common.sh); 8 node not allowed (nothing was read).
 set -u
 M=/home/kaushim07/photometry_mcmc_env
 SHAPE=icq0256; W=$M; PART=1/1
@@ -39,8 +41,8 @@ hostname; git rev-parse HEAD; echo "shape $SHAPE, $MK"
 [ -z "$(git status --porcelain -- src scripts kernels)" ] || { echo "dirty tree"; exit 1; }
 D=/scratch/kaushim07/vesta_data; RAWS=$D/calibrated_raw_images/survey
 V=$D/geometry/grv221108_${SHAPE}_v3; F=$V/survey; LG=$V/logs
-[ -e $V/finalize ] && { echo "$V is finalized: a finished product is never added to"; exit 1; }
-mkdir -p $F $LG/batch_logs
+must 60 test -e $V/finalize && { echo "$V is finalized: a finished product is never added to"; exit 1; }
+must 60 mkdir -p $F $LG/batch_logs || { echo "cannot create $F"; exit 1; }
 S=$(basename $SL .txt); [ $PART = 1/1 ] || S=${S}_part${PART/\//of}
 J=$SLURM_JOB_ID; L=${TMPDIR:-/tmp}/grind_v3_$J; RAW=$L/data/calibrated_raw_images/survey
 SUB=geometry/grind; OUT=$L/data/$SUB/survey
@@ -49,7 +51,7 @@ FAIL=$L/failures.txt; : > $FAIL
 ids=($(grep -v '^#' $SL | sed '/^$/d' | awk -v p=${PART%/*} -v n=${PART#*/} '(NR-1)%n==p-1'))
 [ ${#ids[@]} -gt 0 ] || { echo "no images in $SL (part $PART)"; exit 1; }
 todo=(); for id in "${ids[@]}"; do
-  [ -s $F/${id}_geometry.parquet ] && [ -s $F/${id}_orientation.json ] && continue; todo+=($id); done
+  must 60 test -s $F/${id}_geometry.parquet && must 60 test -s $F/${id}_orientation.json && continue; todo+=($id); done
 echo "slice $S: ${#ids[@]} images, ${#todo[@]} to trace"
 [ ${#todo[@]} = 0 ] && { echo "nothing to do"; exit 0; }
 source ~/miniforge3/etc/profile.d/conda.sh; conda activate photomc_env
@@ -60,14 +62,16 @@ T0=$(date +%s); NB=16; RC=0; RETRY=()
 # keep <id>: both outputs of an image to scratch; the local copies go only once both are there
 keep () { local p=$OUT/${1}_geometry.parquet j=$OUT/${1}_orientation.json
   put $p $F/${1}_geometry.parquet && put $j $F/${1}_orientation.json && rm -f $p $j; }
-trace () { python -u scripts/geometry/run_geometry.py --data-root $L/data --metakernel $MK --mode DSK256 \
+add_line () { echo "$1" >> "$2"; }
+# 16 images took at most 5,170 s with icq0256; no result after 4 h counts as no progress (exit 7)
+trace () { exec python -u scripts/geometry/run_geometry.py --data-root $L/data --metakernel $MK --mode DSK256 \
       --output-subdir $SUB --image-list $1 --workers 8 --registration-gate $GATE > $2 2>&1; }
 for ((b = 0; b < ${#todo[@]}; b += NB)); do
   ids=("${todo[@]:b:NB}"); lst=$L/lists/b$b.txt; : > $lst
   for id in "${ids[@]}"; do stage $RAWS/$id.IMG $RAW && stage $RAWS/$id.LBL $RAW \
     && echo $RAW/$id.IMG >> $lst || echo "$id,stage_failed" >> $FAIL; done
   t=$(date +%s)
-  if [ -s $lst ]; then trace $lst $L/b$b.log; e=$?; else echo "no image of this batch could be staged"; continue; fi
+  if [ -s $lst ]; then must 14400 trace $lst $L/b$b.log; e=$?; else echo "no image of this batch could be staged"; continue; fi
   grep "Registration gate" $L/b$b.log | cut -c1-400; tail -3 $L/b$b.log | cut -c1-400
   put $L/b$b.log $LG/batch_logs/${S}_${J}_b$b.log
   [ $e = 2 ] && { echo "GATE REFUSED the grind"; exit 2; }
@@ -78,12 +82,12 @@ for ((b = 0; b < ${#todo[@]}; b += NB)); do
     rm -f $RAW/$id.IMG $RAW/$id.LBL
   done
   [ -s $FAIL ] && put $FAIL $LG/failures_${S}_${J}_b$b.txt      # so a killed job keeps its reasons
-  echo "batch $b: ${#ids[@]} images in $(( $(date +%s) - t )) s; done in F: $(ls $F | grep -c _orientation.json)"
+  must 60 ls $F > $L/in_F.txt; echo "batch $b: ${#ids[@]} images in $(( $(date +%s) - t )) s; done in F: $(grep -c "_orientation.json$" $L/in_F.txt)"
 done
 for id in ${RETRY[@]+"${RETRY[@]}"}; do
   if keep $id; then echo "late copy ok $id"; else echo "$id,copy_failed" >> $FAIL; RC=4; fi; done
 T1=$(date +%s); echo "slice $S trace wall $((T1 - T0)) s for ${#todo[@]} images, 8 workers"
-echo "$S $J ${#todo[@]} $((T1 - T0))" >> $LG/wall_s.txt
+must 60 add_line "$S $J ${#todo[@]} $((T1 - T0))" $LG/wall_s.txt
 put $FAIL $LG/failures_${S}_$J.txt || RC=4
 echo "failures:"; cat $FAIL
 [ $RC = 0 ] && grep -qv "no FC2 pointing for this image" $FAIL && RC=5

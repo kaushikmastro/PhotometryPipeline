@@ -98,6 +98,161 @@ def test_job_scripts_check_the_node_before_touching_scratch(script):
     assert not any("/scratch" in ln or "mkdir" in ln or "$D" in ln for ln in code[:guard])
 
 
+# ---- a hanging /scratch access stops the whole job (exit 7) after one try ------------------------
+# Every time limit becomes 1 s; squeue/scancel are stubs, so a test can never cancel a real job.
+FAST = 'eval "real_$(declare -f run_to)"; run_to () { shift; real_run_to 1 "$@"; }\n'
+QUEUE = "7 shape_grind\n8 shape_grind\n9 (null)\n10 other\n11 shape_grind\n"
+
+
+def hang(tmp_path: Path, body: str, job: str = "7") -> tuple[subprocess.CompletedProcess, list[str], str]:
+    """Run body with cp, sha256sum, stat and mv that hang on any argument containing HANG.
+    Returns the process, the calls that hung and the job ids given to scancel."""
+    b = tmp_path / "bin"
+    b.mkdir()
+    for c in ("cp", "sha256sum", "stat", "mv"):
+        (b / c).write_text(f'#!/bin/bash\ncase "$*" in *HANG*) echo "{c} $*" >> {tmp_path}/calls; '
+                           f'exec sleep 20 > /dev/null 2>&1;; esac\nPATH=/usr/bin:/bin exec {c} "$@"\n')
+    (tmp_path / "queue").write_text(QUEUE)
+    (b / "squeue").write_text(f"#!/bin/bash\ncat {tmp_path}/queue\n")
+    (b / "scancel").write_text(f'#!/bin/bash\necho "$@" >> {tmp_path}/cancelled\n')
+    for f in b.iterdir():
+        f.chmod(0o755)
+    (tmp_path / "calls").write_text("")
+    r = sh(FAST + body, PATH=f"{b}:{os.environ['PATH']}", SLURM_JOB_ID=job)
+    r.stdout += r.stderr                                          # STOP goes to stderr (the job log)
+    done = tmp_path / "cancelled"
+    return r, (tmp_path / "calls").read_text().splitlines(), done.read_text().strip() if done.exists() else ""
+
+
+@pytest.mark.parametrize("body, command", [
+    ("stage {t}/HANG {t}/out", "cp"),
+    ("put {t}/HANG {t}/out/x", "sha256sum"),                      # reading the source
+    ("put {t}/ok {t}/out/HANG", "cp"),                            # writing the copy
+    ("put {t}/ok {t}/out/HANG2", "sha256sum"),                    # reading an existing target
+    ("sha {t}/HANG", "sha256sum"),
+    ("preflight {t}/HANG {t}/ok", "sha256sum"),
+])
+def test_a_hang_stops_the_job_after_one_try(tmp_path, body, command):
+    for n in ("ok", "HANG"):
+        (tmp_path / n).write_text("x")
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / "HANG2").write_text("x")
+    body = 'python () { echo ' + str(tmp_path / "ok") + "; }\n" + body.format(t=tmp_path)
+    r, calls, cancelled = hang(tmp_path, f"{body} || true; echo NEXT IMAGE")
+    assert r.returncode == 7 and "NEXT IMAGE" not in r.stdout, r.stdout + r.stderr
+    assert len(calls) == 1 and calls[0].startswith(command), calls
+    stop = [ln for ln in r.stdout.splitlines() if ln.startswith("STOP")]
+    assert len(stop) == 1 and "HANG" in stop[0] and "retry 1" not in r.stdout   # the file is named
+    assert cancelled == "8 11"                                    # not this job, not other work
+
+
+def test_a_hanging_stat_stops_the_job(tmp_path):
+    (tmp_path / "in").mkdir()
+    (tmp_path / "in" / "HANG").write_text("x")
+    (tmp_path / "out").mkdir()
+    r, calls, _ = hang(tmp_path, f"cp () {{ command cat $1 > $2; }}\nstage {tmp_path}/in/HANG {tmp_path}/out; echo NEXT")
+    assert r.returncode == 7 and "NEXT" not in r.stdout and len(calls) == 1 and calls[0].startswith("stat")
+
+
+def test_a_hanging_file_test_stops_the_job(tmp_path):
+    """`[ -e file ]` is a stat inside bash itself: must() runs it in a killable child."""
+    r, _, _ = hang(tmp_path, "test () { exec sleep 20 > /dev/null 2>&1; }\nmust 60 test -s /x/IMG; echo NEXT")
+    assert r.returncode == 7 and "NEXT" not in r.stdout and "/x/IMG" in r.stdout
+
+
+def test_stop_message_is_not_swallowed_by_a_redirect(tmp_path):
+    r, _, _ = hang(tmp_path, f"must 60 cp /x/HANG /x > {tmp_path}/file; echo NEXT")
+    assert r.returncode == 7 and "STOP" in r.stdout and (tmp_path / "file").read_text() == ""
+
+
+def test_only_a_job_of_this_grind_cancels_others(tmp_path):
+    """e.g. the test suite run inside a SLURM job, or a script started by hand."""
+    r, _, cancelled = hang(tmp_path, "stage /x/HANG /x; echo NEXT", job="9")
+    assert r.returncode == 7 and cancelled == "" and "nothing cancelled" in r.stdout
+
+
+def test_a_failing_squeue_is_reported(tmp_path):
+    r, _, cancelled = hang(tmp_path, "squeue () { return 1; }\nstage /x/HANG /x; echo NEXT")
+    assert r.returncode == 7 and cancelled == "" and "SQUEUE FAILED" in r.stdout
+
+
+def test_ordinary_copy_errors_are_still_retried(tmp_path):
+    src, n = tmp_path / "a", tmp_path / "n"
+    src.write_text("one")
+    bad_twice = f'cp () {{ echo >> {n}; [ $(wc -l < {n}) -gt 2 ] && cat "$1" > "$2" || echo xxxx > "$2"; }}\n'
+    r = sh(f"{bad_twice}put {src} {tmp_path / 'b'}")
+    assert r.returncode == 0 and r.stdout.count("copy retry") == 2 and (tmp_path / "b").read_text() == "one"
+    n.unlink()
+    r = sh(f"{bad_twice}mkdir {tmp_path / 'd'}; stage {src} {tmp_path / 'd'}")
+    assert r.returncode == 0 and r.stdout.count("stage retry") == 2
+    r = sh(f"stage {tmp_path / 'absent'} {tmp_path / 'd'}; echo rc=$?")
+    assert "rc=1" in r.stdout and r.stdout.count("stage retry") == 4
+
+
+JOB_SCRIPTS = ["submit_engine_gate.sh", "submit_crater_check.sh", "grind_v3/grind_v3.sh",
+               "grind_v3/finalize_v3.sh", "grind_v3/cubes_v3.sh"]
+
+
+@pytest.mark.parametrize("script", JOB_SCRIPTS)
+def test_job_scripts_have_the_comment_that_lets_exit_7_cancel_them_and_no_requeue(script):
+    assert "\n#SBATCH --comment=shape_grind --no-requeue\n" in (ROOT / "scripts" / "submit" / script).read_text()
+
+
+@pytest.mark.parametrize("script", JOB_SCRIPTS)
+def test_job_scripts_touch_scratch_only_through_the_guarded_helpers(script):
+    """No bare file command or [ -e ] on a path variable that points to /scratch, no `timeout`
+    (it waits for a process that cannot be killed)."""
+    import re
+
+    text = (ROOT / "scripts" / "submit" / script).read_text()
+    scratch = r'"?\$\{?(D|R|V|F|LG|C|RAWS|G|RAW|OUT|ref|p|f)\b'
+    if script == "submit_engine_gate.sh":
+        scratch = r'"?\$\{?(D|R|ref|p)\b'                         # RAW, G, O are node-local / home there
+    elif script == "grind_v3/grind_v3.sh":
+        scratch = r'"?\$\{?(D|V|F|LG|RAWS)\b'
+    for ln in text.splitlines():
+        if ln.lstrip().startswith("#"):
+            continue
+        assert "timeout " not in ln, ln
+        for cmd in (r"\[ (! )?-[a-z] ", r"(?<!must 60 )\b(mkdir -p|cp|mv|ls|stat|rm -f) ", r">> ?"):
+            assert not re.search(cmd + scratch, ln), ln
+
+
+@pytest.mark.parametrize("script", JOB_SCRIPTS)
+def test_every_wait_in_the_job_scripts_ends_in_exit_7(script):
+    """run_to only returns 124; must() stops the job. The tracer and the checks have a limit too."""
+    code = [ln for ln in (ROOT / "scripts" / "submit" / script).read_text().splitlines()
+            if not ln.lstrip().startswith("#")]
+    assert not [ln for ln in code if "run_to" in ln]
+    bare = [ln for ln in code if "python -u" in ln and "must " not in ln]
+    if script == "grind_v3/grind_v3.sh":
+        assert len(bare) == 1 and bare[0].startswith("trace () { exec python -u")
+        assert [ln for ln in code if " trace $lst" in ln and "must 14400 trace $lst" in ln]
+    elif script == "grind_v3/cubes_v3.sh":                        # reads node-local copies only
+        stage = next(i for i, ln in enumerate(code) if "stage $V/survey/${id}_geometry.parquet $L/stage || exit 4" in ln)
+        assert len(bare) == 1 and stage < code.index(bare[0]) and "--stage-dir $L/stage" in "".join(code[stage:])
+    else:
+        assert not bare
+
+
+def test_run_to_is_used_only_where_a_timeout_may_be_survived():
+    """In must() itself and for squeue/scancel, after the decision to stop."""
+    used = [ln.strip() for ln in COMMON.read_text().splitlines() if "run_to " in ln and not ln.startswith("#")]
+    assert len(used) == 4 and used[0].startswith("run_to () {") and used[3].startswith("must () {")
+    assert "run_to 60 squeue" in used[1] and "run_to 60 scancel" in used[2]
+
+
+def test_put_and_stage_have_no_unlimited_file_access():
+    """cp, mv, rm, mkdir and [ -e ] only behind must() (local temporary files excepted)."""
+    import re
+
+    text = COMMON.read_text()
+    body = text[text.index("\nput () {"):text.index("\n# preflight")]
+    lines = [ln for ln in body.splitlines() if not ln.startswith(("#", "_same_size"))]
+    bare = re.compile(r'(?<!must 60 )(?<!must 240 )(?<!must 300 )\b(cp|mv|rm|mkdir|stat|test) -?|\[ (! )?-[a-z] "\$[dst12]"')
+    assert len(lines) > 12 and not [ln for ln in lines if bare.search(re.sub(r'echo "[^"]*"', "", ln))]
+
+
 @pytest.mark.slow
 @pytest.mark.skipif(not (Path.home() / "miniforge3/etc/profile.d/conda.sh").exists(), reason="needs conda")
 def test_grind_script_end_to_end_with_a_stub_tracer(tmp_path):

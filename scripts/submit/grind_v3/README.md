@@ -17,7 +17,11 @@ Absolute paths for the slice, image list and gate files; options before the othe
 
 Dec 30 2026: the odd-numbered Curta nodes hang on Lustre OSTs 18-23 and are drained by any job that
 reads there. Every script refuses nodes outside `../node_guard.sh` (exit 8): submit with `-w c020` or
-`-w c028`. Exit 7 (a kernel or raw image unreadable): stop, do not resubmit.
+`-w c028`. Exit 7 = a `/scratch` access made no progress within its limit, or an input was unreadable: the job
+stops at once without a retry, names the file and cancels the other jobs of these scripts
+(`--comment=shape_grind`). Resubmit nothing; tell the user. Only ordinary copy errors are retried.
+The tracer and the checks have limits too (4 h per batch of 16 images, 3 h per gate batch, 0.5-1 h per check):
+SPICE reads the kernels from scratch. `--no-requeue`: SLURM must not restart a job by itself.
 
 Test of the grind script with a stub tracer: `tests/grind_v3_smoke.sh` (`pytest --run-slow`).
 

@@ -5,7 +5,7 @@
 W=$1; T=${TMPDIR:?}/smoke; mkdir -p $T/data/calibrated_raw_images/survey $T/kern; cd $T
 mkdir c; cp -r $W/scripts $W/src $W/kernels c/; cp $W/.gitignore c/; cd c; git init -q .
 cat > scripts/geometry/run_geometry.py <<'PY'
-import argparse, json, sys
+import argparse, json, os, sys, time
 from pathlib import Path
 p = argparse.ArgumentParser()
 for o in ("data-root", "metakernel", "mode", "output-subdir", "image-list", "workers", "registration-gate"): p.add_argument("--" + o)
@@ -14,6 +14,7 @@ if a.registration_gate.endswith("/refuse"): sys.exit(2)
 out = Path(a.data_root) / a.output_subdir / "survey"; bad = 0
 for f in map(Path, open(a.image_list).read().split()):
     i = f.stem
+    if i == os.environ.get("HANG_TRACE"): time.sleep(90)
     if i == "I05": print(f"x - ERROR - Target item failure summary -> File: {f} | Trace context: {i}: nearest FC2 CK epoch is +400 s: no FC2 pointing for this image"); bad = 1; continue
     if i == "I07" and Path(a.data_root, "../../fail07").resolve().exists(): bad = 1; continue
     (out / f"{i}_geometry.parquet").write_text("geom " + i); (out / f"{i}_orientation.json").write_text(json.dumps({"id": i}))
@@ -48,6 +49,20 @@ rm $F/survey/I07*; touch $T/fail07; grep -n "fail07" scripts/geometry/run_geomet
 sed -i "s#Path(a.data_root, \"../../fail07\").resolve()#Path('$T/fail07')#" scripts/geometry/run_geometry.py; git -c user.name=t -c user.email=t@t commit -qam t2; C=$(git rev-parse --short HEAD)
 SLURM_JOB_ID=5 $G --shape icq0512 $T/slice_9.txt $T/g.json $C > o4 2>&1; ck "silent failure: exit 5" $? 5; ck "logged" "$(grep -c 'I07,no output and no error' $F/logs/failures_slice_9_5.txt)" 1
 rm $T/kern/de421.bsp; SLURM_JOB_ID=6 $G --shape icq0512 $T/slice_9.txt $T/g.json $C > o5 2>&1; ck "unreadable kernel: exit 7" $? 7
+# --- a copy that hangs (user's rule, Dec 30): one try, exit 7, no further image, other grind jobs cancelled
+echo de421.bsp > $T/kern/de421.bsp; rm -f $T/fail07; mkdir $T/bin; F4=$T/data/geometry/grv221108_icq1024_v3/survey
+printf '#!/bin/bash\necho "$*" >> %s/cp_calls\ncase "$*" in *$HANG*) exec sleep 60 >/dev/null 2>&1;; esac\nexec /usr/bin/cp "$@"\n' $T > $T/bin/cp
+printf '#!/bin/bash\nprintf "21 shape_grind\\n22 shape_grind\\n23 shape_grind\\n24 (null)\\n"\n' > $T/bin/squeue
+printf '#!/bin/bash\necho "$*" >> %s/cancelled\n' $T > $T/bin/scancel; chmod +x $T/bin/*
+sed -i 's/local t=$1 /local t=8 /' scripts/submit/shape_common.sh; git -c user.name=t -c user.email=t@t commit -qam t3; C=$(git rev-parse --short HEAD)
+HANG=I21.IMG PATH=$T/bin:$PATH SLURM_JOB_ID=21 $G --shape icq1024 $T/slice_9.txt $T/g.json $C > o8 2>&1; ck "hanging raw image: exit 7" $? 7
+ck "tried once" "$(grep -c 'I21.IMG' $T/cp_calls)" 1; ck "no further image touched" "$(grep -cE 'I(2[2-9]|[34][0-9])' $T/cp_calls)" 0
+ck "names the file" "$(grep -c '^STOP.*I21.IMG' o8)" 1; ck "the finished batch is kept" "$(ls $F4/*.parquet | wc -l)" 15
+ck "cancels the other grind jobs only" "$(cat $T/cancelled 2>/dev/null)" "22 23"
+: > $T/cp_calls; HANG=survey/I18_geometry.parquet PATH=$T/bin:$PATH SLURM_JOB_ID=21 $G --shape icq1024 $T/slice_9.txt $T/g.json $C > o9 2>&1; ck "hanging copy to scratch: exit 7" $? 7
+ck "tried once (write)" "$(grep -c 'I18_geometry.parquet' $T/cp_calls)" 1; ck "no further image copied" "$(ls $F4/*.parquet | wc -l)" 16
+HANG=none HANG_TRACE=I18 PATH=$T/bin:$PATH SLURM_JOB_ID=21 $G --shape icq1024 $T/slice_9.txt $T/g.json $C > o9 2>&1; ck "hanging tracer: exit 7" $? 7
+ck "names the command" "$(grep -c "^STOP.*trace " o9)" 1; ck "nothing more after the tracer hang" "$(ls $F4/*.parquet | wc -l)" 16
 echo "# dirty" >> scripts/submit/shape_common.sh
 $G --shape icq0512 $T/slice_9.txt $T/g.json $C > o7 2>&1; ck "dirty tree refused" "$? $(tail -1 o7)" "1 dirty tree"
 ck "reasons kept per batch" "$(ls $F/logs/failures_slice_9_part1of2_2_b0.txt | wc -l)" 1
