@@ -156,8 +156,8 @@ def test_job_scripts_check_the_node_before_touching_scratch(script):
 
 
 # ---- /scratch accesses that time out (rule in shape_common.sh) ------------------------------------
-# Every time limit becomes 1 s, the 2 h wait 1 s and the hold ends at once unless a test sets HOLD_END; squeue/scancel are stubs, so a test can never cancel a real job.
-FAST = 'eval "real_$(declare -f run_to)"; run_to () { shift; real_run_to 1 "$@"; }\n'
+# Every time limit becomes 3 s (2-3 s: bash counts whole seconds; 1 s failed on a busy node), the 2 h wait 1 s and the hold ends at once unless a test sets HOLD_END; squeue/scancel are stubs, so a test can never cancel a real job.
+FAST = 'eval "real_$(declare -f run_to)"; run_to () { shift; real_run_to 3 "$@"; }\n'
 UNKILLABLE = 'kill () { [ "$1" = -9 ] || builtin kill "$@"; }\n'      # kill -9 has no effect
 QUEUE = ("7 RUNNING shape_grind\n8 PENDING shape_grind\n9 RUNNING (null)\n10 PENDING other\n"
          "11 RUNNING shape_grind\n12 PENDING shape_grind\n")
@@ -364,28 +364,28 @@ def test_a_grind_batch_starts_only_if_it_can_finish():
 
 # ---- the process survives the kill: wait 2 h, then hold the job ------------------------------------
 def test_a_slow_stall_is_waited_for_and_then_retried(tmp_path):
-    """kill -9 has no effect, the process ends by itself after 6 s, within HANG_WAIT: a stall, not a hang."""
+    """kill -9 has no effect, the process ends by itself after 9 s, within HANG_WAIT: a stall, not a hang."""
     (tmp_path / "STALL1").write_text("content")
     (tmp_path / "out").mkdir()
     t = time.monotonic()
     r, calls, cancelled = hang(tmp_path, f"_same_size () {{ :; }}\nstage {tmp_path}/STALL1 {tmp_path}/out; echo NEXT rc=$?",
-                               HANG_S="6", HANG_WAIT="40")
+                               HANG_S="9", HANG_WAIT="40")
     assert r.returncode == 0 and "NEXT rc=0" in r.stdout and "STOP" not in r.stdout, r.stdout
-    assert time.monotonic() - t > 5.5 and (tmp_path / "out" / "STALL1").read_text() == "content"
+    assert time.monotonic() - t > 8.5 and (tmp_path / "out" / "STALL1").read_text() == "content"
     assert len(calls) == 1 and stalls(tmp_path) == ["slow", "first"]
     assert cancelled == "" and not (tmp_path / "STOP").exists()
 
 
 def test_a_real_hang_holds_the_job_until_the_process_is_gone(tmp_path):
     t = time.monotonic()
-    r, calls, cancelled = hang(tmp_path, f"(sleep 7; ls {tmp_path} > {tmp_path}/at7; cat {tmp_path}/cancelled >> {tmp_path}/at7) > /dev/null 2>&1 &\n"
-                               "stage /x/HANG /x; echo NEXT", HANG_S="14", HOLD_END="120")
+    r, calls, cancelled = hang(tmp_path, f"(sleep 11; ls {tmp_path} > {tmp_path}/at11; cat {tmp_path}/cancelled >> {tmp_path}/at11) > /dev/null 2>&1 &\n"
+                               "stage /x/HANG /x; echo NEXT", HANG_S="17", HOLD_END="120")
     assert r.returncode == 7 and "NEXT" not in r.stdout and len(calls) == 1, r.stdout
-    assert time.monotonic() - t > 13.5                            # not before the process ended
+    assert time.monotonic() - t > 16.5                            # not before the process ended
     out = r.stdout
     assert out.index("STOP on ") < out.index("HOLDING this job") < out.index("the hung process is gone: leaving")
-    at7 = (tmp_path / "at7").read_text()                          # STOP file and cancelling come before the hold
-    assert "STOP\n" in at7 and CANCELLED in at7 and cancelled == CANCELLED
+    at11 = (tmp_path / "at11").read_text()                          # STOP file and cancelling come before the hold
+    assert "STOP\n" in at11 and CANCELLED in at11 and cancelled == CANCELLED
     stop = (tmp_path / "STOP").read_text()
     assert "job 7" in stop and "/x/HANG" in stop and "still alive" in stop
 
@@ -424,7 +424,7 @@ def test_the_stop_file_ends_a_running_job_before_the_next_copy(tmp_path, second)
 def test_the_stop_file_is_seen_after_a_stall_instead_of_a_retry(tmp_path):
     (tmp_path / "STALL1").write_text("x")
     r, calls, _ = hang(tmp_path, f"(sleep 3; echo y > $STOP_FILE) &\nstage {tmp_path}/STALL1 {tmp_path}/bin; echo NEXT",
-                       HANG_S="6", HANG_WAIT="40")
+                       HANG_S="9", HANG_WAIT="40")
     assert r.returncode == 9 and "NEXT" not in r.stdout and len(calls) == 1 and stalls(tmp_path) == ["slow", "first"], r.stdout
 
 
