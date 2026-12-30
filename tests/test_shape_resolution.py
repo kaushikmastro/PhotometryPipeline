@@ -78,6 +78,35 @@ def test_residual_budget_separates_additive_trends_from_the_rest():
     assert np.hypot(b["leftover_pct"], b["geometry_part_pct"]) == pytest.approx(cv)
 
 
+@pytest.mark.parametrize("label, folder, wrong", [
+    ("icq0512", "/g/shape_resolution_test/icq0512/survey", False), ("icq0256", "/g/grv221108_icq0256_v3/survey", False),
+    ("v3_full", "/g/grv221108_icq0256_v3/survey", False), ("icq1024", "/g/shape_resolution_test/icq0512/survey", True),
+    ("icq0512", "/g/unnamed/survey", True)])
+def test_cube_label_must_match_its_geometry_directory(label, folder, wrong):
+    assert fs.wrong_geometry(label, {"input_dir": folder}) is wrong
+
+
+def test_control_fails_when_a_notebook_value_is_missing_or_differs(tmp_path):
+    val = {"w": "0.545006", "g": "-0.276429", "theta_bar": "24.880132", "w_err": "0.001720", "g_err": "0.001459",
+           "theta_bar_err": "0.428000", "chi2_nu": "1.021446", "frms_pct": "", "budget_cv_total_pct": "3.229",
+           "budget_nongeometric_leftover_pct": "2.31", "budget_geometry_explained_pct": "2.25"}
+    head = {"geometry": "v3_grv221108", "case": "case1", "dark_cut": "nocut", "weighting": "floor",
+            "notebook": "notebooks/hapke_region_50.ipynb"}
+    fit = {"weighting": "floor", "w": 0.545006, "g": -0.276429, "theta_bar": 24.880132, "w_err": 0.00172,
+           "g_err": 0.001459, "theta_bar_err": 0.428, "chi2_nu": 1.021446, "frms_pct": 3.4,
+           "cv_rmse_pct": 3.228994, "leftover_pct": 2.314468, "geometry_part_pct": 2.251586}
+
+    def bad(**change):
+        row = {**head, **val, **change}
+        p = tmp_path / "nb.csv"
+        p.write_text(",".join(row) + "\n" + ",".join(row.values()) + "\n")
+        return fs.control_differences([fit], p, 50)
+
+    assert bad() == []
+    assert bad(g_err="0.001470") == ["floor g_err"]
+    assert bad(w="") == ["floor w: no notebook value"]
+
+
 def test_settings_differences_ignores_only_the_input_dir_and_time():
     a = {"input_dir": "/a", "built_utc": "1", "min_iof_cos": 0.0, "image_ids_sha256": "x"}
     assert fs.settings_differences({"a": a, "b": {**a, "input_dir": "/b", "built_utc": "2"}}) == []

@@ -7,7 +7,7 @@ Status: **OPEN** = cause or fix unknown; **SUSPECTED** = seen, not confirmed;
 
 | # | bug | effect | how found | fix | products affected | guarding test | status |
 |---|---|---|---|---|---|---|---|
-| 1 | Survey v2 geometry misregistered (frame/pole of the 110825 DSK vs pck00010) | interior topography ~12 km (median 47 px) from where the geometry puts it; per-pixel i, e off by median ~7 deg (p90 ~20) | crater check (`check_registration.py`, job 27098060, Dec 23 2026) | `7238ebf` (branch `fix/geometry-grv221108`): the engine loads only the fixed metakernel `kernels/dawn_vesta_grv221108_v1.tm` (the gravity-team grv221108 set: FK dawn_v16, FC2 CK, Dawn + Vesta SPKs, PCK, DSK icq0256), refuses an unregistered DSK/pole pair and traces at the FC2 CK epoch. **Engine gate PASS** (job 27117453, the engine itself, 20 Survey images): median 0.12 px, 20/20 accepted, common rotation 0.016 deg (F-test p 0.022, 0.15 px rms: not significant), crater gate 5/5 (`outputs/engine_gate/survey20_7238ebf/`); identical to variant e (\|di\|, \|de\| = 0.0). **Not an independent check:** icq0256 is an SPC shape built from these FC images with the same grv orbit and pointing, so 0.12 px shows the set is self-consistent; no Survey image is truly held out from the shape | Survey v2 (all letters) and everything from it: golden cubes `*_v2*`, nocut fits, ratio maps; HAMO/LAMO too (same DSK + PCK) | `test_geometry_synthetic_spice.py::test_shape_pole_pair_guard`, `test_engine_loads_only_the_given_metakernel`, `test_known_pairs_registry_is_the_grv221108_set`; slow `test_registration_gate.py::test_survey_registration_gate_real_images` (still fails on v2); grind gate in `run_geometry.py` | **FIXED; Survey regenerated (v3, Dec 28)**: `geometry/grv221108_icq0256_v3/survey` (1,120 images, 1,097 PASS; crater check 40/40, median 0.12 px), cubes `*_grv221108_v3_nocut`; v2 superseded ("Survey v3"). HAMO/LAMO not regenerated (old vs new on 50 images: `outputs/compare_v2_grv/c50_5d2859c/`) |
+| 1 | Survey v2 geometry misregistered (frame/pole of the 110825 DSK vs pck00010) | interior topography ~12 km (median 47 px) from where the geometry puts it; per-pixel i, e off by median ~7 deg (p90 ~20) | crater check (`check_registration.py`, job 27098060, Dec 23 2026) | `7238ebf` (branch `fix/geometry-grv221108`): the engine loads only the fixed metakernel `kernels/dawn_vesta_grv221108_v1.tm` (the gravity-team grv221108 set: FK dawn_v16, FC2 CK, Dawn + Vesta SPKs, PCK, DSK icq0256), refuses an unregistered DSK/pole pair and traces at the FC2 CK epoch. **Engine gate PASS** (job 27117453, the engine itself, 20 Survey images): median 0.12 px, 20/20 accepted, common rotation 0.016 deg (F-test p 0.022, 0.15 px rms: not significant), crater gate 5/5 (`outputs/engine_gate/survey20_7238ebf/`); identical to variant e (\|di\|, \|de\| = 0.0). **Not an independent check:** icq0256 is an SPC shape built from these FC images with the same grv orbit and pointing, so 0.12 px shows the set is self-consistent; no Survey image is truly held out from the shape (Dec 30: the DSK's own comments say Survey images were not used for the final topography, HAMO/LAMO were; orbit and pointing are shared. See "Shape-resolution test".) | Survey v2 (all letters) and everything from it: golden cubes `*_v2*`, nocut fits, ratio maps; HAMO/LAMO too (same DSK + PCK) | `test_geometry_synthetic_spice.py::test_shape_pole_pair_guard`, `test_engine_loads_only_the_given_metakernel`, `test_known_pairs_registry_is_the_grv221108_set`; slow `test_registration_gate.py::test_survey_registration_gate_real_images` (still fails on v2); grind gate in `run_geometry.py` | **FIXED; Survey regenerated (v3, Dec 28)**: `geometry/grv221108_icq0256_v3/survey` (1,120 images, 1,097 PASS; crater check 40/40, median 0.12 px), cubes `*_grv221108_v3_nocut`; v2 superseded ("Survey v3"). HAMO/LAMO not regenerated (old vs new on 50 images: `outputs/compare_v2_grv/c50_5d2859c/`) |
 | 2 | ~8 px left after the a1 pole | limb and interior agree to 1-4 px in a1 | re-trace test (jobs 27098294-7) | d (FK v16 + FC2 CK, old DSK, a1 pole) still 7.9 px; **e (whole grv221108 set) 0.12 px**: the old DSK/PCK/SPK combination, not the CK alone, carries the error | same as #1 | same as #1 | **explained by #1's fix candidate**; which kernel of the set matters is untested |
 | 3 | X-mirror: column direction differs between phases | Survey (pre-fix) geometry mirrored; corr(iof, LS) +0.45 vs -0.26 | DSK pilot FC21B0006203, Oct 2026 | `a94b0cb` (PR #16, wrong for HAMO/LAMO) → `554815b` (PR #17, per-phase axis + per-image `orientation_check`), `1eda8de` | every pre-fix Survey product (regenerated as v2) | `test_geometry_synthetic_spice.py` (analytic sphere per phase, pre-fix replay), `orientation_check` PASS-only rule | **FIXED** by table; since `7238ebf` all three phases are col0_minus_x (row 4); the old HAMO/LAMO col0_plus_x came from misregistered v1 products (likely); RC/approach unconfigured (raise) |
 | 13 | grv221108 FC2 CK has no epoch for some images | the engine cannot trace them: no FC2 CK epoch within 0.02 s of SCLK start + 0.193 s + exposure/2. Uncovered: Survey 4/1,124, HAMO 279/5,547 (incl. all 199 HAMO-1 F1B of DOY 246-264), LAMO 1,594/10,443 (incl. all 192 F1B of DOY 312-345; 9 of them have an epoch 20-22 ms off) | CK pre-check for the direction test, Dec 24 2026 | engine raises `FC2PointingUnavailable` and writes nothing (no fallback pointing). List `outputs/direction_test/fc2_ck_uncovered_engine_rule.csv` (from census job 27110542, `fc2_ck_coverage_grv221108_r2.csv`; the first attempt, job 27105940, left an empty file); both copied to `/scratch/kaushim07/vesta_data/direction_test/` | any grv221108 rebuild | `test_image_without_fc2_ck_epoch_raises_and_writes_nothing`, `test_tk_camera_frame_is_refused` | **OPEN** (those images have no geometry; the Survey v3 grind refused exactly the 4 predicted: FC21B0004430, 5448, 6121, 6628) |
@@ -253,6 +253,7 @@ on `13a2955~1`, the geometry tests on tag `pre-mirror-fix`):
 | `..._synthetic_spice.py::test_engine_loads_only_the_given_metakernel`, `test_parquet_records_kernels_and_epoch`, `test_shape_pole_pair_guard[10 cases], `test_pair_guard_compares_pool_values`, `test_pair_guard_refuses_a_binary_pck`, `test_second_camera_ck_is_refused`, `test_code_commit_hashes_uncommitted_changes`, `test_fc2_ck_snap_window_is_0_02_s`]`, `test_known_pairs_registry_is_the_grv221108_set`, `test_text_kernel_assignments_parses_data_blocks_only` (Dec 2026) | kernel set (bug #1): no dawn_dynamic.tm preference, kernels recorded, unknown DSK/pole pair, extra or overriding orientation keys, two DSKs, DSK (any segment) in another frame or around another body, a changed pool value, a binary PCK, a second FC2 CK all raise; snap window 0.02 s; dirty-tree hash. Mutation-checked Dec 27 (job 27131442): every guard has a test that fails when it is removed | — |
 | `..._synthetic_spice.py::test_sample_axis_override_*`, `test_parquet_records_kernel_fingerprint_and_grind_gate` | direction override traces the other column direction and is recorded; parquet fingerprint == the grind's fingerprint for the same metakernel; check_grind passes the whole scope (worklist + parquets already in the output) to the gate | angles 1e-5 deg |
 | `test_registration_gate.py::test_split_grind_counts_geometry_already_in_the_output[9/10]`, `test_parallel_ungated_pilots_into_one_directory_share_a_ledger`, `test_fixed_pilot_set_may_exceed_ten_images_and_nothing_else` (Dec 28) | ungated-pilot gap: a grind split into calls of <= 10 into one directory (in sequence: parquets on disk; in parallel: the ledger) is refused at 11 images in scope; a repeated call is not counted twice; more than 10 ungated only for the phase's `PILOT_IMAGES` (one outsider, another phase, two phases or no ids: refused). On `4db1e81` they fail only because the functions are missing (jobs 27134258, 27138793); mutation-checked by the Dec 28 review (existing parquets ignored, only the worklist counted, set membership unchecked, two phases allowed, glob instead of rglob: each caught; "only the worklist counted" only by the spy in `test_parquet_records_kernel_fingerprint_and_grind_gate`) | — |
+| `..._synthetic_spice.py::test_known_pairs_registry_is_the_grv221108_set` (three pairs since Dec 29), `test_shape_resolution_metakernels_differ_only_in_the_dsk[0512/1024]`, `test_shape_resolution.py` | shape-resolution test: metakernels equal but for the DSK entry; mixed shapes, a missing image, another epoch, pole file or kernel list refused; cube settings must match; residual budget on synthetic trends | see file |
 
 The synthetic SPICE setup (`_write_kernels`): LSK, type-1 SCLK for -203, spherical Vesta
 (R = 250 km) with a fixed TK body frame, stationary Sun/Vesta/Dawn in a type-8 SPK, a
@@ -362,6 +363,11 @@ project's kernel, `vesta_gaskell_256_110825.bds`, is the Q=256 *downsample* of i
 give a direct empirical measure of θ̄'s shape-model sensitivity (same surface, ~4x finer
 plates, isolates the mesh-resolution effect from any data change). Obvious first item for
 a systematic budget when one is built — do not act on this without being asked.
+
+**Dec 30 2026: a first measurement exists** (other DSK family: the grv221108 icq0256/0512/1024, 50
+Survey images, see "Shape-resolution test"), and it depends on the weighting. From 1.66 km to
+0.42 km facets theta_bar changes by +0.02 to +0.09 deg with floor weighting (largest step between two
+meshes 0.12 deg) and by -0.20 to -0.62 deg with statistical weighting; fit errors 0.2-1.2 deg.
 
 ## Validated Shadow Filter: iof > 0.01
 
@@ -892,7 +898,7 @@ from `7238ebf` on" below), DSK/UNPRIORITIZED, column direction from the phase ta
   `<v3>/finalize/crater_images_40_seed20261227.txt`: 28 F1B, 9 C, 3 D): **PASS, 40/40
   accepted, median 0.115 px, max 0.43 px** (FC21B0006526), peaks 0.68-0.93
   (`outputs/grind_v3/crater40_seed20261227.json`, copy in `<v3>/finalize/`). Caveat as for
-  the gate: icq0256 is SPC from these images, so this shows self-consistency. Its JSON says
+  the gate: icq0256 is SPC from these images, so this shows self-consistency. (Dec 30: the DSK's own comments say Survey images were not used for the final topography, HAMO/LAMO were; orbit and pointing are shared. See "Shape-resolution test".) Its JSON says
   `licenses_grind: true` (crater_check.py writes that for every PASS), but it cannot license a
   grind: its images are not the fixed `GATE_IMAGES`.
 - **Golden cubes** (job 27138622, `build_golden_from_geometry.py`, PASS images of the v3
@@ -993,6 +999,93 @@ table: `results/hapke_case_regions.md`.)
   fits).
 - Longitudes are in the grv221108 IAU_VESTA frame now; v2 longitudes differ (other prime
   meridian), so v2 and v3 maps cannot be compared cell by cell without conversion.
+
+## Shape-resolution test: icq0256 / icq0512 / icq1024 on 50 Survey images (Dec 29-30 2026)
+
+**What it is.** The same 50 Survey images (`scripts/submit/shape_resolution/images50_seed20261225.csv`,
+the Dec 25 compare list) traced with three meshes of the same gravity-team shape, binned and
+fitted (Case 1) identically. Branch `analysis/shape-resolution-test`, engine commit `e7961e6`. A test,
+not a product: **icq0256 stays the production DSK** (`DEFAULT_METAKERNEL` unchanged). Full tables:
+`results/shape_resolution_50img.md` (`.csv`: every fit, full precision).
+
+| DSK | plates | mean edge (km) | sqrt(mean plate area) (km) | bytes | sha256 |
+|---|---|---|---|---|---|
+| `dawn_vesta_grv_icq0256_v1.bds` | 786,432 | 1.661 | 1.070 | 30,333,952 | `4633618b...` |
+| `dawn_vesta_grv_icq0512_v1.bds` | 3,145,728 | 0.831 | 0.536 | 112,483,328 | `cc48d28208a4b405687b8ee921749d9392d8c93da8d2eb6c19aa2226666c17d6` |
+| `dawn_vesta_grv_icq1024_v1.bds` | 12,582,912 | 0.416 | 0.268 | 420,804,608 | `d5a8fecbfaacda6c4e036356889f80a391b6074ee730dc240842f97c3e0a342a` |
+
+- **Kernels:** new DSKs from NAIF `pub/naif/DAWN/kernels/dsk/`, in `spice_kernels_grv221108/`;
+  metakernels `kernels/dawn_vesta_grv221108_icq{0512,1024}_v1.tm` = the production one with only the DSK
+  entry changed; both registered in `KNOWN_SHAPE_POLE_PAIRS` with `dawn_vesta_grv221108_v1.tpc`. The
+  comments of all three DSKs recommend that PCK (and de440.bsp; the set uses de421.bsp), but their MKDSK
+  setup loaded `dawn_vesta26j.tpc`, so "built with that PCK" (metakernel comments, elsewhere here) is not
+  literally what they say. The same for all three meshes.
+- **DSK comment area:** the final topography used HAMO/LAMO/HAMO2 images; Approach and Survey
+  images only gave the a priori shape and "were not used to compute the final global topography
+  model". So the Survey crater check is less circular than the caveats elsewhere in this file say
+  (they call icq0256 "SPC from these images"); orbit and pointing still come from the same solution.
+- **256 geometry reused** from v3 (`4db1e81`; `geometry_engine.py` differs from `e7961e6` only by the
+  two registry entries). Checked: the 5 gate images retraced at `e7961e6` are identical to v3 in
+  every row and column.
+- **Checks:** crater gate PASS 5/5 for each DSK, median 0.12 / 0.06 / 0.07 px, max 0.34 / 0.29 / 0.27 px
+  (256 / 512 / 1024; job 27154656); orientation 50/50 PASS in all three, provenance differs only in
+  the DSK (and its metakernel and fingerprint) and, for 256, the commit (job 27154665, `provenance.json`).
+- **Fit control:** the same script on the four full v3 cubes reproduces the notebooks'
+  printed Case 1 w, g, theta_bar, their errors and chi2_nu (both weightings) and CV-RMSE, leftover and
+  geometry part (floor).
+
+Case 1, floor weighting (statistical weighting: results file):
+
+| region | DSK | w | g | theta_bar (deg) | CV-RMSE % | fRMS % | leftover % | bins | pixels |
+|---|---|---|---|---|---|---|---|---|---|
+| i,e<50 | 256 | 0.5198 ± 0.0027 | -0.2955 ± 0.0022 | 20.29 ± 1.14 | 5.534 | 6.110 | 4.538 | 991 | 17,923,239 |
+| i,e<50 | 512 | 0.5211 ± 0.0027 | -0.2946 ± 0.0022 | 20.26 ± 1.14 | 5.562 | 6.112 | 4.510 | 997 | 17,915,680 |
+| i,e<50 | 1024 | 0.5224 ± 0.0026 | -0.2934 ± 0.0022 | 20.38 ± 1.11 | 5.496 | 6.082 | 4.415 | 998 | 17,905,317 |
+| i,e<60 | 256 | 0.5238 ± 0.0018 | -0.2890 ± 0.0016 | 20.54 ± 0.48 | 5.900 | 6.437 | 4.816 | 1584 | 26,265,515 |
+| i,e<60 | 512 | 0.5248 ± 0.0018 | -0.2883 ± 0.0016 | 20.48 ± 0.48 | 5.910 | 6.447 | 4.774 | 1592 | 26,247,900 |
+| i,e<60 | 1024 | 0.5264 ± 0.0018 | -0.2869 ± 0.0016 | 20.60 ± 0.47 | 5.820 | 6.376 | 4.659 | 1595 | 26,205,506 |
+| i,e<70 | 256 | 0.5253 ± 0.0014 | -0.2859 ± 0.0013 | 20.61 ± 0.29 | 6.123 | 6.704 | 5.140 | 2277 | 33,704,818 |
+| i,e<70 | 512 | 0.5267 ± 0.0014 | -0.2849 ± 0.0013 | 20.63 ± 0.29 | 6.065 | 6.630 | 5.056 | 2285 | 33,678,182 |
+| i,e<70 | 1024 | 0.5278 ± 0.0013 | -0.2837 ± 0.0012 | 20.65 ± 0.28 | 6.010 | 6.645 | 4.986 | 2292 | 33,620,252 |
+| i,e<80 | 256 | 0.5233 ± 0.0011 | -0.2870 ± 0.0011 | 20.12 ± 0.22 | 6.731 | 11.084 | 5.991 | 3008 | 39,169,239 |
+| i,e<80 | 512 | 0.5244 ± 0.0011 | -0.2862 ± 0.0011 | 20.17 ± 0.22 | 6.687 | 10.953 | 5.924 | 3027 | 39,151,603 |
+| i,e<80 | 1024 | 0.5252 ± 0.0011 | -0.2853 ± 0.0010 | 20.14 ± 0.21 | 6.663 | 11.143 | 5.879 | 3037 | 39,106,103 |
+
+- Largest change 256 -> 1024, floor weighting: w +0.0026, g +0.0022, theta_bar +0.09 deg; statistical
+  weighting: w +0.0025, g +0.0023, theta_bar -0.62 / -0.27 / -0.23 / -0.20 deg (i,e<50/60/70/80; errors 1.2 /
+  0.5 / 0.3 / 0.3). Not monotonic: with floor weighting 512 -> 1024 is +0.12 deg for i,e<50 and < 60. Leftover
+  falls by 0.11-0.16 percentage points (floor). fRMS at i,e<80 is set by few bins (10 of 3,037 hold 40 % of
+  the sum for 1024). These 50-image values are not comparable with the full v3 fits
+  (theta_bar 22.6-24.9 there): other images, fewer pixels per bin.
+- **Per-pixel change** (median / p90, i,e<80; the other regions agree within 0.2 deg): 256 vs 512
+  |di| 1.71 / 5.21, |de| 1.70 / 5.18 deg; 256 vs 1024 2.08 / 6.59, 2.06 / 6.52; 512 vs 1024 1.34 / 4.17,
+  1.34 / 4.17.
+- **Time per image** (one worker): pilot, all three on one node at once: 362 / 464 / 759 s; the 50
+  images: 370 (Dec 25 run) / 461 / 716 s. Ratio to 256: 1.25-1.28 (512), 1.94-2.09 (1024). Limits: in the
+  pilot the 1024 images finished on a less loaded node (ratio may be low); the 50 images ran on other nodes
+  and, for 256, another day.
+- **Full Survey grind estimate** (v3's 531 worker-s per image x ratio x 1,120 images): 165 worker-h
+  (256, measured), 206-212 (512), 320-346 (1024), which scales v3's start-up, copy and idle time with the DSK
+  too; trace time alone 115 / 143 / 223 worker-h. With 64 workers 2.6 / 3.2-3.3 / 5.0-5.4 h if evenly loaded
+  (v3 took 3.8 h wall). Copy stalls come on top (one 13-image slice traced for 27 min and ran 2 h 07 min).
+- **Files:** geometry `geometry/shape_resolution_test/{icq0512,icq1024,pilot_icq<q>}/survey/`, cubes
+  `golden/shape_resolution_test/survey50_icq<q>_i<X>_e<X>_nocut.parquet`, gates, provenance, comparisons,
+  fits and logs `shape_resolution_test/` (all under `/scratch/kaushim07/vesta_data/`). Jobs 27154571-76
+  (download, facets), 27154656-75 (pilot to fits), 27161226 (tables). Scripts
+  `scripts/submit/shape_resolution/`, `scripts/diagnostics/shape_resolution.py`,
+  `scripts/analysis/{fit_shape_resolution,shape_resolution_report}.py`; tests `tests/test_shape_resolution.py`.
+- A full grind with 512 or 1024 needs its own engine pilot and gate at its commit
+  ("Registration gate"). These gates license only `e7961e6` run from `.tmp/wt_shape`: the kernel fingerprint
+  hashes resolved paths, the metakernel's included, so the same commit in another checkout is refused.
+- **Independent review** (Dec 30, fresh subagent, own code, `.tmp/review_shape/REPORT.md`, not tracked): no
+  error in the products. In all 150 files the metadata differs only in the DSK entries, commit and
+  orientation scores; I/F identical in 46.4 M common pixels per pair; i, e recomputed from each DSK at 300
+  random pixels in 9 images per mesh match only the file's own mesh; all 12 cubes rebuilt with the same bins,
+  counts and mean I/F; all 24 fits reproduced (<= 1e-6 relative in w, g, theta_bar; HapkeModel itself
+  shared); medians and p90 of |di|, |de| confirmed. Not checked: a re-trace, raw .IMG values, the crater
+  check itself. Its findings on the text and script checks are fixed: `fit_shape_resolution.py` now refuses a
+  cube whose geometry directory is not its label's DSK and a control with a missing notebook value (added
+  after the run; the review checked the run's inputs directly).
 
 ## Survey v2: frame, version letters, ratio maps, pole check (Dec 2026) -- v2 SUPERSEDED by v3 (above)
 
@@ -1142,7 +1235,8 @@ job 27098060; tests `tests/test_check_registration.py`). Verdict by the rules fi
     combination; which kernel of the set matters is untested (a variant with only the grv
     PCK + DSK would tell). On 10 new images e also passes (0.16 px; all 20 together 0.12 px,
     20/20 accepted; |di|, |de| vs v2 median 6.9 / 6.8 deg).
-  - **Caveat: not an independent check.** icq0256 is an SPC shape solved from these FC images
+  - **Caveat: not an independent check.** (Dec 30: the DSK's own comments say Survey images were not used for the final topography, HAMO/LAMO were; orbit and pointing are shared. See "Shape-resolution test".)
+    As written on Dec 24: icq0256 is an SPC shape solved from these FC images
     with the same grv orbit and pointing, so e's 0.12 px shows that the set is self-consistent;
     no Survey image is truly held out from the shape.
   - Run: `sbatch scripts/submit/submit_kernel_probe.sh <images>` (writes the d/e metakernels,

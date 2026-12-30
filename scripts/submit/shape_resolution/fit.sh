@@ -12,4 +12,6 @@ stage $D/golden/survey_binned_icq0256_i${X}_e${X}_grv221108_v3_nocut.parquet $L/
 for q in 0256 0512 1024; do f=survey50_icq${q}_i${X}_e${X}_nocut.parquet; stage $C/$f $L/; A="$A icq$q=$L/$f"; done
 python -u scripts/analysis/fit_shape_resolution.py --region $X --cubes $A --notebook-csv results/hapke_case_regions.csv \
   --workers 16 --output $L/fit.csv; RC=$?
-put $L/fit.csv $O/fit_region_$X.csv || RC=4; exit $RC
+# a failed control (exit 5) keeps its fits out of the results
+[ $RC = 0 ] || exit $RC
+put $L/fit.csv $O/fit_region_$X.csv

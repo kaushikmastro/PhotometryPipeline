@@ -10,7 +10,8 @@ sqrt(CV-RMSE^2 - leftover^2), noise = 100 rms(std / sqrt(n)) / mean(obs).
 
 --cubes takes <label>=<cube>. Cubes other than v3_full must share the image list, region and
 every build setting (golden_build metadata), or the script stops. v3_full, the production cube,
-is a control: its floor fit is compared with the notebook row in --notebook-csv.
+is a control: every Case 1 value the notebook printed that this script computes is compared with
+--notebook-csv. An icq<q> label must match the geometry directory the cube was built from.
 
 Compute node only (CLUSTER RULE 4).
 """
@@ -22,6 +23,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import socket
 import sys
 from concurrent.futures import ProcessPoolExecutor
@@ -64,6 +66,12 @@ def settings_differences(builds: dict[str, dict]) -> list[str]:
             if b.get(k) != builds[first].get(k)]
 
 
+def wrong_geometry(label: str, build: dict) -> bool:
+    """True unless the cube's input directory names the label's DSK, and only that one."""
+    want = "icq0256" if label == CONTROL else label
+    return set(re.findall(r"icq\d{4}", build["input_dir"])) != {want}
+
+
 def fit_cube(label: str, cube: Path, region: int, workers: int) -> list[dict]:
     rr._init(str(cube))
     df = pd.read_parquet(cube)
@@ -102,7 +110,8 @@ def fit_cube(label: str, cube: Path, region: int, workers: int) -> list[dict]:
 def control_differences(rows: list[dict], notebook_csv: Path, region: int) -> list[str]:
     """Floor and statistical fits of the production cube vs the printed notebook values."""
     bad = []
-    names = {"w": "w", "g": "g", "theta_bar": "theta_bar", "w_err": "w_err", "chi2_nu": "chi2_nu",
+    names = {"w": "w", "g": "g", "theta_bar": "theta_bar", "w_err": "w_err", "g_err": "g_err",
+             "theta_bar_err": "theta_bar_err", "chi2_nu": "chi2_nu", "frms_pct": "frms_pct",
              "cv_rmse_pct": "budget_cv_total_pct", "leftover_pct": "budget_nongeometric_leftover_pct",
              "geometry_part_pct": "budget_geometry_explained_pct"}
     with open(notebook_csv, newline="") as fh:
@@ -112,7 +121,9 @@ def control_differences(rows: list[dict], notebook_csv: Path, region: int) -> li
     for r in rows:
         for mine, theirs in names.items():
             text = nb[r["weighting"]].get(theirs, "")
-            if not text:
+            if not text:       # the notebooks print the budget and fRMS for some fits only
+                if mine in ("w", "g", "theta_bar", "w_err", "g_err", "theta_bar_err", "chi2_nu"):
+                    bad.append(f"{r['weighting']} {mine}: no notebook value")
                 continue
             d, half = r[mine] - float(text), 0.5 * rr.print_resolution(text)
             ok = abs(d) <= 1.01 * half
@@ -140,6 +151,8 @@ def main(argv=None) -> int:
     if diff:
         sys.exit("cubes differ in more than the geometry: " + "; ".join(diff))
     for k, b in builds.items():
+        if wrong_geometry(k, b):
+            sys.exit(f"{k}: cube was built from {b['input_dir']}")
         if (b["incidence_max"], b["emission_max"], b["min_iof_cos"]) != (a.region, a.region, 0):
             sys.exit(f"{k}: cube is not i,e < {a.region} without a dark cut")
     rows, bad = [], []
