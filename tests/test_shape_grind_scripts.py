@@ -333,6 +333,13 @@ def test_the_waits_are_60_s_and_2_h():
     assert r.stdout.split() == ["60", "7200", "600", "120", "/home/kaushim07/photometry_mcmc_env/logs/STOP_shape_grind"]
 
 
+@pytest.mark.parametrize("left, rc", [(7850, 6), (7990, 0)])
+def test_an_access_needs_time_for_its_limit_the_kill_the_2_h_wait_and_the_stop(left, rc):
+    """The real waits: 60 + 60 + 7200 + 600 = 7920 s for an access with a 60 s limit (70 s margin for a slow start)."""
+    r = sh("must 60 true; echo NEXT", KILL_WAIT="60", HANG_WAIT="7200", SLURM_JOB_END_TIME=str(int(time.time()) + left))
+    assert r.returncode == rc and ("NEXT" in r.stdout) is (rc == 0), r.stdout + r.stderr
+
+
 # seconds of worst-case work before the last access, and the limit of that access
 WORK = {"submit_engine_gate.sh": (2 * 10800 + 3 * 1800, 300), "submit_crater_check.sh": (3600, 1800),
         "grind_v3/grind_v3.sh": (13698 * 2.09, 10800 + 3600),     # slowest slice of Dec 27 x icq1024/icq0256, then a batch
