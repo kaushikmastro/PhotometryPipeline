@@ -67,7 +67,7 @@ T0=$(date +%s); NB=16; RC=0; RETRY=(); TRACE_S=10800; COPY_S=3600
 keep () { local p=$OUT/${1}_geometry.parquet j=$OUT/${1}_orientation.json
   put $p $F/${1}_geometry.parquet && put $j $F/${1}_orientation.json && rm -f $p $j; }
 add_line () { echo "$1" >> "$2"; }
-# a batch took at most 5,170 s with icq0256 (icq1024: about 1.5 x the tracing); no result after TRACE_S: exit 7
+# a batch took at most 5,170 s with icq0256 (mostly copying; icq1024 traces about 2 x as long); no result after TRACE_S: exit 7
 trace () { exec python -u scripts/geometry/run_geometry.py --data-root $L/data --metakernel $MK --mode DSK256 \
       --output-subdir $SUB --image-list $1 --workers 8 --registration-gate $GATE > $2 2>&1; }
 for ((b = 0; b < ${#todo[@]}; b += NB)); do

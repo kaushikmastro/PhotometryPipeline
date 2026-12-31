@@ -16,7 +16,7 @@ export PYTHONPATH=$W/src       # the package is installed editable from the main
 # Rule (user, Dec 30 2026). After a timeout the process is killed; then
 #   it ends within 2 h (usually at once): a stall. Logged, tried again, at most 2 retries of the same access;
 #   still alive after 2 h:                a real hang.
-# A real hang, 3 stalled files in a row, more than 10 in one hour (all jobs together), or a third stall of
+# A real hang, 3 stalled files in a row, 10 in one hour (all jobs together), or a third stall of
 # the same access STOPS the grind (stop7): write the STOP file ($STOP_FILE, node_guard.sh), cancel the
 # PENDING jobs of these scripts, print STOP, hold this job until the hung process is gone or the job's
 # time is nearly up (leaving earlier makes SLURM drain the node), then exit 7. A RUNNING job is never
@@ -67,7 +67,7 @@ stop7 () { local a=$ALIVE
     cancel_pending; ALIVE=$a; [ -z "$a" ] || _hold; } >&2; exit 7; }
 # time_left <seconds>: is there time for a limit of <seconds>, the kill, the 2 h wait and the stop?
 time_left () { [ $(_left) -ge $(($1 + KILL_WAIT + HANG_WAIT + END_MARGIN)) ]; }
-_need_time () { time_left $1 || { echo "OUT OF TIME: less than $1 s + kill and hang time left in this job; submit it again (a gate or finalize job under a new name) (${*:2})" >&2; exit 6; }; }
+_need_time () { time_left $1 || { echo "OUT OF TIME: less than $1 s + kill and hang time left in this job; submit it again (a gate under a new name; finalize, cubes: see After an early end in the README) (${*:2})" >&2; exit 6; }; }
 # new_file: the next access belongs to another file; a file without a stall ends the row of stalled ones.
 # put, stage and sha are one file each (IN_FILE); any other must() is a file of its own.
 new_file () { check_stop "before the next file"; [ $STALLED = 1 ] || ROW=0; STALLED=0; }
@@ -82,7 +82,7 @@ _stalled () { local w=again n                               # <try> <seconds> <c
   _log $w "try $1: no result in $2 s, killed, gone after ${WAITED} s: $3" || stop7 "cannot write $STALL_LOG, so stalls cannot be counted"
   [ $ROW -lt 3 ] || stop7 "3 stalled files in a row, the last: $3"
   n=$(awk -v a=$(($(date +%s) - 3600)) '$1 >= a && $4 == "first"' "$STALL_LOG" | wc -l)
-  [ $n -le 10 ] || stop7 "$n stalled files in one hour, the last: $3"
+  [ $n -lt 10 ] || stop7 "$n stalled files in one hour, the last: $3"
   [ $1 -lt 3 ] || stop7 "the same access stalled 3 times: $3"
   check_stop "before a retry"; }
 # must <seconds> <command...>: the command's own status; the rule above on a timeout. The command must be

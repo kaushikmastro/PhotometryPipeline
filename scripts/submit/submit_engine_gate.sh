@@ -89,7 +89,7 @@ else
   once 1800 python -u scripts/diagnostics/crater_check.py --geometry-dir $G --raw-dir $RAW --images $IMGS \
       --output $O/crater_${PH}.json; CG=$?; echo "crater check exit $CG (0 PASS, 3 FAIL)"; [ $CG = 0 ] || RC=3
 fi
-# after the checks, so that a stall here cannot lose their results. After exit 7 a PASS JSON is not a
+# after the checks, so that a stall here cannot lose their results. If the job did not end with exit 0, a PASS JSON is not a
 # finished gate.
 tocopy $L/data/geometry/gate $R/$N.partial && must 60 mv_dir $R/$N.partial $R/$N \
   && echo "copied to $R/$N" || { echo "COPY TO SCRATCH FAILED: $R/$N.partial incomplete"; [ $RC = 0 ] && RC=4; }

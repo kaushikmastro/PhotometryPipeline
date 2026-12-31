@@ -288,8 +288,8 @@ def test_three_stalled_files_in_a_row_stop_everything(tmp_path, order, rc):
         assert len(calls) == 4 and cancelled == ""
 
 
-@pytest.mark.parametrize("recent, old, again, rc", [(10, 0, 0, 7), (9, 20, 20, 0)])
-def test_more_than_ten_stalled_files_in_an_hour_stop_everything(tmp_path, recent, old, again, rc):
+@pytest.mark.parametrize("recent, old, again, rc", [(9, 0, 0, 7), (8, 20, 20, 0)])
+def test_ten_stalled_files_in_an_hour_stop_everything(tmp_path, recent, old, again, rc):
     """Counted over all jobs through the common log; retries of the same file do not count."""
     now = int(time.time())
     (tmp_path / "stalls").write_text("".join(
@@ -298,7 +298,7 @@ def test_more_than_ten_stalled_files_in_an_hour_stop_everything(tmp_path, recent
     (tmp_path / "STALL1").write_text("x")
     r, _, cancelled = hang(tmp_path, f"stage {tmp_path}/STALL1 {tmp_path}/bin; echo NEXT", killable=True)
     assert r.returncode == rc and ("NEXT" in r.stdout) is (rc == 0), r.stdout
-    assert ("11 stalled files in one hour" in r.stdout) is (rc == 7) and cancelled == (CANCELLED if rc else "")
+    assert ("10 stalled files in one hour" in r.stdout) is (rc == 7) and cancelled == (CANCELLED if rc else "")
 
 
 def test_a_rename_that_was_done_before_it_stalled_is_accepted(tmp_path):
