@@ -35,6 +35,8 @@ if [ -z "${SLURM_JOB_ID:-}" ]; then
 fi
 [ "${GRIND_CONTROL:-}" = 1 ] && guard_node
 source "$CONDA_SH"; conda activate "$CONDA_ENV"; cd $W
+# its temporary server took more than the default 20 s to start on a busy node (Jan 1 2027)
+export PREFECT_SERVER_EPHEMERAL_STARTUP_TIMEOUT_SECONDS=${PREFECT_SERVER_EPHEMERAL_STARTUP_TIMEOUT_SECONDS:-240}
 P=scripts/prefect/prefect_grind_phase_flow.py; a=()
 for x in "$@"; do case $x in --no-prefect|--dry-run) P=scripts/prefect/grind_plan.py;; esac; [ $x = --no-prefect ] || a+=("$x"); done
 exec python -u $P "${a[@]}"

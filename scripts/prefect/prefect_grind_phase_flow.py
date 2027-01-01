@@ -124,3 +124,6 @@ if __name__ == "__main__":
         orchestrated_grind(**vars(grind_plan.parser().parse_args()))
     except grind_plan.PlanError as e:
         sys.exit(f"REFUSED: {e}")
+    except RuntimeError as e:                                     # Prefect itself, e.g. its server did not start
+        sys.exit(f"PREFECT FAILED: {e}\nJobs already submitted go on: look with `grind_control.sh status`, then `resume`, or `start` if there "
+                 "is no new run. The same without Prefect: --no-prefect")
