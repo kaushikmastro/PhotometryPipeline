@@ -17,7 +17,7 @@ cube). `--mem` and `--cores` are those of one slice job; one worker per core.
 - **SLURM holds the order** (`afterok`); nothing has to stay alive after `start`. The slices form as many chains as nodes
   may be used (slice k waits for slice k - n), so never more jobs can start than `MAX_NODES` allows, other jobs of yours
   (Jupyter) included.
-- **Where it runs.** On the login node the command submits itself as a short job (1 core, < 1 min, on a node already in use
+- **Where it runs.** On the login node the command submits itself as a short job (1 core, usually about 1 min, `--dry-run` too, on a node already in use
   if there is one), waits and prints its log; `status` is plain shell. Inside a job it runs directly. `start`, `resume` and
   `watch` are a Prefect flow (`orchestrated-grind` in `scripts/prefect/prefect_grind_phase_flow.py`); `--no-prefect` does the
   same without Prefect, e.g. when its server does not answer.
@@ -32,6 +32,12 @@ cube). `--mem` and `--cores` are those of one slice job; one worker per core.
   after you have looked at it. Same commit and checkout only, and only if as many nodes are free
   as chains are unfinished. A repeated gate gets a new name (`_r2`).
   Finalize, cubes: see "After an early end".
+
+- **Use a worktree nobody commits in** until the run is over: a run lasts days, slices and `resume` need the checkout at the commit of
+  the start, and the two Survey runs (512, 1024) should use the same commit.
+- **Good to know.** Nothing resumes by itself: `watch` reports and ends. `resume` of a run with two chains is refused while another
+  job of yours (Jupyter) uses one of two nodes: end that job first. A job that starts while your jobs use too many nodes waits up to
+  `GUARD_WAIT` (15 min) for one to end, then exits 8. `MEM_CUBES` (80 GB) is untested for Survey size until the first cubes are built.
 
 Code: `scripts/prefect/grind_plan.py` (no Prefect in it); tests `tests/test_grind_plan.py` with a fake SLURM.
 

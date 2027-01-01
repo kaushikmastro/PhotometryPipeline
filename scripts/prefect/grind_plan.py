@@ -243,7 +243,7 @@ def common_list_warning(cfg: dict, plan: dict) -> list[str]:
         return []
     open_ = [s for s in SHAPES if s != plan["shape"] and not any(d.exists() for d in finalize_dirs(cfg, plan["phase"], s))]
     return [f"{', '.join(open_)} not finished: the common image list needs all three shapes, so this run will end at the step common "
-            "(exit 1, geometry and checks done). Finish the other shape, then resume --run <this run> --retry-failed"] if open_ else []
+            "(exit 1, geometry and checks done). Finish the other shape from the same commit, then resume --run <this run> --retry-failed"] if open_ else []
 
 
 def describe(cfg: dict, plan: dict) -> str:
