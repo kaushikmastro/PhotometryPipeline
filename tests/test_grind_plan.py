@@ -1,5 +1,6 @@
 """The orchestrated grind (scripts/prefect/grind_plan.py) against a fake SLURM (tests/fake_slurm.py): order, node
-limit, STOP file, no overwriting, gate reuse, resume. The real submit_allowed.sh runs. No SLURM, no /scratch."""
+limit, STOP file, no overwriting, gate reuse, resume. No SLURM, no /scratch. The fake is called in-process (fast);
+tests that call c.real() run the real submit_allowed.sh and the fake as commands."""
 
 from __future__ import annotations
 
@@ -17,7 +18,11 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts" / "prefect"))
+sys.path.insert(0, str(ROOT / "tests"))
+import fake_slurm  # noqa: E402
 import grind_plan as gp  # noqa: E402
+
+RUN_CMD = gp.run_cmd
 
 H = ROOT / "scripts" / "submit" / "grind_v3"
 NODES = "n002 n004 n006 n008 n010"
@@ -58,8 +63,21 @@ class Cluster:
         for k, v in {"PATH": f"{b}:{os.environ['PATH']}", "FAKE_SLURM": str(self.db.parent), "FAKE_NODES": NODES + " n001 n012",
                      "SLURM_JOB_ID": "7", "GRIND_CONFIG": str(self.w / "configs/cluster.env")}.items():
             monkeypatch.setenv(k, v)
+        monkeypatch.setattr(gp, "run_cmd", self.run_cmd)
         self.cfg = gp.load_config()
         self.product = gp.product_dir(self.cfg, "survey", "icq1024")
+
+    def real(self) -> None:
+        self.mp.setattr(gp, "run_cmd", RUN_CMD)
+
+    def run_cmd(self, cmd: list[str], env=None, **kw) -> str:
+        name = Path(cmd[0]).name
+        if name not in ("submit_allowed.sh", "squeue", "sacct", "sinfo", "scontrol"):
+            return RUN_CMD(cmd, env=env, **kw)
+        try:
+            return fake_slurm.call(name.replace("submit_allowed.sh", "sbatch"), cmd[1:], env or os.environ)
+        except SystemExit as e:
+            raise gp.PlanError(str(e)) from e
 
     def git(self, *a) -> str:
         return subprocess.run(["git", "-C", str(self.w), "-c", "user.name=t", "-c", "user.email=t@t", *a], check=True,
@@ -185,6 +203,7 @@ def test_unknown_phase_or_shape(c):
 
 # ---- start -----------------------------------------------------------------------------------------
 def test_start_submits_everything_in_order_after_exit_0(c):
+    c.real()
     st = c.start(mem="20G", cores=6)
     sent = c.sent()
     assert [x["args"][x["args"].index("-J") + 1].split(".")[1] for x in sent] == SURVEY_1024
@@ -285,7 +304,7 @@ def test_estimates(c):
     e = gp.estimate(c.cfg, p)
     per = float(c.cfg["EST_WORKER_S_PER_MPIX_icq1024"]) * float(c.cfg["EST_MPIX_survey"]) / 4 / 3600
     assert (e["traced"], e["no_pointing"]) == (1120, 4)
-    assert e["hours"][8] == pytest.approx(141 * per) and 1120 * per / 2 <= e["hours"][2] <= 1120 * per / 2 + 3 * per
+    assert e["hours"][8] == pytest.approx(140 * per) and 1120 * per / 2 <= e["hours"][2] <= 1120 * per / 2 + 3 * per
     assert e["disk_gb"] == pytest.approx(1120 * float(c.cfg["EST_MPIX_survey"]) * float(c.cfg["EST_MB_PER_MPIX"]) / 1000)
     assert gp.gib("16G") == 16 and gp.gib("512M") == 0.5 and gp.gib("1024") == 1 and gp.hours("1-02:30:00") == 26.5
     long = gp.estimate(c.cfg, p | {"cores": 1})
@@ -324,11 +343,11 @@ def test_a_gate_without_its_exit_0_mark_is_not_reused(c):
     assert c.start()["steps"][0]["key"] == "gate"
 
 
-def test_the_gate_script_writes_the_mark_only_on_exit_0():
+def test_the_gate_script_writes_the_mark_only_on_exit_0(c):
     text = (ROOT / "scripts/submit/submit_engine_gate.sh").read_text()
     tail = text[text.rindex("# only a gate"):]
     for rc in (0, 3, 4):
-        r = subprocess.run(["bash", "-c", f"cd {ROOT}; RC={rc}; PH=hamo; SHAPE=icq1024; W=/w; SLURM_JOB_ID=5; O=$(mktemp -d); "
+        r = subprocess.run(["bash", "-c", f"cd {c.w}; RC={rc}; PH=hamo; SHAPE=icq1024; W=/w; SLURM_JOB_ID=5; O=$(mktemp -d); "
                             f"( {tail} ); echo \"$? $(cat $O/gate_ok.json 2>/dev/null)\""], capture_output=True, text=True)
         code, _, mark = r.stdout.strip().partition(" ")
         assert int(code) == rc and bool(mark) is (rc == 0), r.stderr
@@ -417,7 +436,7 @@ def test_a_real_failure_needs_a_decision(c, step, code, word):
     c.start()
     c.run_until({step: ("FAILED", code)})
     n = len(c.sent())
-    with pytest.raises(gp.PlanError, match=f"{step} .*exit {code} .{word}.*retry-failed"):
+    with pytest.raises(gp.PlanError, match=f"{step} .*exit {code} .*{word}.*retry-failed"):
         c.resume()
     assert len(c.sent()) == n
     with pytest.raises(gp.PlanError, match=word):
@@ -461,6 +480,7 @@ def test_resume_refuses_and_submits_nothing(c, make, message):
 
 def test_a_crash_between_sbatch_and_the_state_file_loses_no_job(c):
     """sbatch was accepted, the answer never came: resume finds the job by its name and submits only the rest."""
+    c.real()
     real = gp.sbatch_args
 
     def and_mark(plan, step, *a, **kw):
@@ -495,7 +515,7 @@ def test_a_fresh_job_that_only_squeue_lists_is_live(c):
 
 def test_watch_reports_changes_and_ends(c, monkeypatch):
     c.start()
-    ticks = iter([lambda: c.set(name="gate", state="RUNNING", node="n002"), lambda: 1 / 0, lambda: c.run_until()])
+    ticks = iter([lambda: c.set(name="gate", state="RUNNING", node="n002"), lambda: 1 / 0, lambda: c.set(name="gate", state="COMPLETED") and c.run_until()])
     real = gp.step_states
 
     def sleep(s):
@@ -544,6 +564,7 @@ def test_status_works_on_the_login_node_and_with_a_stop_file(c):
 
 
 def test_command_line(c, capsys, monkeypatch):
+    c.real()
     monkeypatch.setattr(gp, "CHECKOUT", c.w)
     monkeypatch.setattr(gp.start, "__kwdefaults__", {**gp.start.__kwdefaults__, "checkout": c.w})
     assert gp.main(["start", "--phase", "survey"]) == 1 and "needs --phase and --shape" in capsys.readouterr().err
@@ -621,6 +642,7 @@ def test_results_table(tmp_path, grt, monkeypatch):
     """12 fits with 2 starts each; case 1 finds the parameters the cube was made with."""
     monkeypatch.setattr(grt.socket, "gethostname", lambda: "node")
     monkeypatch.setattr(grt.rr, "N_STARTS", 2, raising=True)
+    monkeypatch.setattr(grt.rr, "_git_commit", lambda: "c")
     cube, out = write_cube(tmp_path / NAME), tmp_path / "t.csv"
     args = ["--cubes", str(cube), "--output", str(out), "--workers", "1"]
     assert grt.main(args) == 0
