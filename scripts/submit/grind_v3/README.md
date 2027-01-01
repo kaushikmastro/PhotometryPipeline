@@ -23,10 +23,14 @@ cube). `--mem` and `--cores` are those of one slice job; one worker per core.
   same without Prefect, e.g. when its server does not answer.
 - **State:** `outputs/grind_runs/<run>/` (`state.json`, slice lists, crater JSON, common image list, `results_*.csv`).
 - **start refuses** if: STOP file, a drained allowed node (`--drained-ok`), uncommitted `src`, `scripts` or `kernels`, another
-  grind in the queue, no free node, or the product folder or a cube exists already.
+  grind in the queue, no free node, or the product is finished (`outputs/grind_v3/finalize_*`). It reads nothing on `/scratch`:
+  the first slice refuses a product folder of another run (or one without `run_id`) and a new product whose cubes exist
+  (`grind_v3.sh --run <run id>`; a product belongs to one run). Survey 512 and 1024 need each other for the common image list:
+  the first of the two ends at the step `common` (start and dry run say so); `resume --run <id> --retry-failed` once the other is done.
 - **resume** leaves finished and running jobs alone and resubmits what ended early and everything after it: once without asking
   for exit 6, 8, 9, TIMEOUT, NODE_FAIL or CANCELLED. Any other failure (exit 1-5, 7, out of memory) needs `--retry-failed`
-  after you have looked at it. Same commit and checkout only. A repeated gate gets a new name (`_r2`).
+  after you have looked at it. Same commit and checkout only, and only if as many nodes are free
+  as chains are unfinished. A repeated gate gets a new name (`_r2`).
   Finalize, cubes: see "After an early end".
 
 Code: `scripts/prefect/grind_plan.py` (no Prefect in it); tests `tests/test_grind_plan.py` with a fake SLURM.

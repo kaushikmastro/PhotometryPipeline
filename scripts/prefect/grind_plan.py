@@ -49,7 +49,10 @@ class PlanError(RuntimeError):
 
 
 def run_cmd(cmd: list[str], **kw) -> str:
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=180, **kw)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=180, **kw)
+    except subprocess.TimeoutExpired as e:
+        raise PlanError(f"{' '.join(map(str, cmd[:4]))} ... gave no answer in 180 s. If it was a submission, resume finds the job by its name") from e
     if r.returncode:
         raise PlanError(f"{' '.join(map(str, cmd[:4]))} ... failed (exit {r.returncode}): {(r.stdout + r.stderr).strip()}")
     return r.stdout
@@ -87,6 +90,12 @@ def product_dir(cfg: dict, phase: str, shape: str) -> Path:
 def finalize_dir(cfg: dict, phase: str, shape: str) -> Path:
     """Same rule as O in finalize_v3.sh."""
     return Path(cfg["OUTPUT_ROOT"]) / "grind_v3" / (f"finalize_{shape}" + ("" if phase == "survey" else f"_{phase}"))
+
+
+def finalize_dirs(cfg: dict, phase: str, shape: str) -> list[Path]:
+    """Folders that say the product is finished. The first icq0256 Survey run called its folder just "finalize"."""
+    d = finalize_dir(cfg, phase, shape)
+    return [d, d.with_name("finalize")] if (phase, shape) == ("survey", "icq0256") else [d]
 
 
 def split_slices(ids: list[str], per_slice: int) -> list[list[str]]:
@@ -222,9 +231,19 @@ def warnings(cfg: dict, plan: dict, est: dict) -> list[str]:
     if plan["phase"] != "survey" and not plan["gate_reused"]:
         w.append(f"the {plan['phase'].upper()} gate has never passed (bug log #4: HAMO 3/5, LAMO 0/5 images accepted in December with icq0256). "
                  "If it fails again, exit 3 cancels everything after it.")
+    w += common_list_warning(cfg, plan)
     if plan["nodes"] > int(cfg["MAX_NODES"]):
         w.append(f"--nodes {plan['nodes']} is above MAX_NODES={cfg['MAX_NODES']}: a real run is refused")
     return w
+
+
+def common_list_warning(cfg: dict, plan: dict) -> list[str]:
+    """The Survey cubes of icq0512 and icq1024 use the images PASS in all three shapes: every other shape must be finished by then."""
+    if not any(s["key"] == "common" for s in plan["steps"]):
+        return []
+    open_ = [s for s in SHAPES if s != plan["shape"] and not any(d.exists() for d in finalize_dirs(cfg, plan["phase"], s))]
+    return [f"{', '.join(open_)} not finished: the common image list needs all three shapes, so this run will end at the step common "
+            "(exit 1, geometry and checks done). Finish the other shape, then resume --run <this run> --retry-failed"] if open_ else []
 
 
 def describe(cfg: dict, plan: dict) -> str:
@@ -392,9 +411,9 @@ def start(cfg: dict, *, phase: str, shape: str, nodes: int | None = None, mem: s
             raise PlanError(f"{len(other)} job(s) of another grind are in the queue, e.g. {other[0]['name']} ({other[0]['id']})")
         # nothing here looks at the data file system (an access could hang, without the rules of shape_common.sh): the
         # first slice refuses a product or cubes that exist already (grind_v3.sh --run)
-        fin = finalize_dir(cfg, phase, shape)
-        if fin.exists():
-            raise PlanError(f"{fin} exists: {phase} {shape} is a finished product, never mixed or overwritten")
+        fin = [d for d in finalize_dirs(cfg, phase, shape) if d.exists()]
+        if fin:
+            raise PlanError(f"{fin[0]} exists: {phase} {shape} is a finished product, never mixed or overwritten")
         free = free_nodes(cfg)
         if free < 1:
             raise PlanError("my other jobs use or wait for all the nodes I may use")
@@ -410,6 +429,8 @@ def start(cfg: dict, *, phase: str, shape: str, nodes: int | None = None, mem: s
         plan["started"] = f"{dt.datetime.now():%Y-%m-%dT%H:%M:%S}"
         save(plan)
         log(f"run {run_id}, gate {'reused: ' + plan['gate'] if plan['gate_reused'] else 'new'}")
+        for x in common_list_warning(cfg, plan):
+            log(f"WARNING: {x}")
         submit(plan, [s["key"] for s in plan["steps"]], set(), log)
         log(f"submitted {len(plan['steps'])} jobs; state: {run / 'state.json'}")
         return plan
@@ -495,14 +516,12 @@ def resume(cfg: dict, run_id: str | None = None, *, retry_failed: bool = False, 
             log("nothing to resubmit: every step is done, running or waiting")
             return state
         own = {j for s in state["steps"] for j in s.get("jobs", [])}
-        heads = [k for k in redo if not [a for a in steps[k]["after"] if a in redo or st[a]["status"] == "live"]]
         others = [q for q in my_queue() if q["comment"] == "shape_grind" and q["id"] not in own]
         if others:
             raise PlanError(f"jobs of another grind are in the queue, e.g. {others[0]['name']} ({others[0]['id']})")
-        busy = sum(r["status"] == "live" and not any(st[a]["status"] == "live" for a in steps[k]["after"]) for k, r in st.items())
-        # chains that are not finished: so many jobs of this run can be able to start at once, now or later
+        # unfinished slice chains: so many jobs of this run can be ready at once, now or later; every other step is alone
         open_chains = len({i % state["nodes"] for i, k in enumerate(x for x in st if re.fullmatch(r"s\d+", x)) if st[k]["status"] != "done"})
-        need, free = max(len(heads) + busy, open_chains), free_nodes(cfg, own)
+        need, free = max(1, open_chains), free_nodes(cfg, own)
         if need > free:
             raise PlanError(f"the run needs {need} node(s), my other jobs leave {free}; try later")
         if "gate" in redo:             # a gate never overwrites an earlier one

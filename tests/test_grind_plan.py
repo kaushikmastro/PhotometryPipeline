@@ -252,8 +252,7 @@ def test_the_heads_wait_for_the_short_control_job_only(c, monkeypatch):
     (lambda c: c.mp.delenv("SLURM_JOB_ID"), "login node"),
     (lambda c: c.mp.setenv("FAKE_DRAINED", "n004"), "drained allowed"),
     (lambda c: (c.w / "scripts/submit/x.sh").write_text("x"), "uncommitted"),
-    (lambda c: c.product.mkdir(parents=True), "never mixed or overwritten"),
-    (lambda c: (c.tmp / "data/golden").mkdir(parents=True) or (c.tmp / "data/golden" / "survey_binned_icq1024_i50_e50_grv221108_v3_nocut.parquet").write_text(""), "cubes exist"),
+    (lambda c: gp.finalize_dir(c.cfg, "survey", "icq1024").mkdir(parents=True), "never mixed or overwritten"),
     (lambda c: c.set("50", comment="shape_grind"), "another grind"),
     (lambda c: (c.set("50"), c.set("51", node="n004")), "all the nodes"),
     (lambda c: (c.set("50", node="n[002,004]")), "all the nodes"),
@@ -284,6 +283,48 @@ def test_start_and_resume_exclude_each_other(c):
     assert c.sent() == []
 
 
+def test_survey_512_or_1024_says_when_the_other_shapes_are_missing(c):
+    c.start()
+    assert "WARNING: icq0256, icq0512 not finished" in "\n".join(c.out)
+    root = Path(c.cfg["OUTPUT_ROOT"]) / "grind_v3"
+    for d in ("finalize", "finalize_icq0512"):                     # "finalize": the first icq0256 run
+        (root / d).mkdir(parents=True)
+    p = gp.build_plan(c.cfg, phase="survey", shape="1024", nodes=2, run_id="r_1", commit="a", checkout=c.w)
+    assert gp.common_list_warning(c.cfg, p) == []
+    for phase, shape in (("survey", "256"), ("hamo", "1024")):     # no common list there
+        p = gp.build_plan(c.cfg, phase=phase, shape=shape, nodes=2, run_id="r_1", commit="a", checkout=c.w)
+        assert gp.common_list_warning(c.cfg, p) == []
+
+
+def test_the_first_icq0256_product_counts_as_finished(c):
+    (Path(c.cfg["OUTPUT_ROOT"]) / "grind_v3/finalize").mkdir(parents=True)
+    with pytest.raises(gp.PlanError, match="never mixed or overwritten"):
+        c.start(shape="256")
+    assert c.sent() == []
+
+
+def test_every_slice_names_its_run_and_start_reads_nothing_on_the_data_file_system(c):
+    c.product.mkdir(parents=True)                                  # the first slice refuses it, not start
+    st = c.start()
+    for s in st["steps"]:
+        assert (s["args"][s["args"].index("--run") + 1:][:1] == [st["run_id"]] if s["key"][1:].isdigit() else "--run" not in s["args"])
+
+
+.mark.parametrize("in_job", [False, True])
+def test_a_checkout_inherited_from_another_job_is_not_used(c, in_job):
+    other = c.tmp / "other"
+    other.mkdir()
+    script = c.w / "scripts/submit/grind_v3/results_v3.sh"
+    e = {**os.environ, "GRIND_CHECKOUT": str(other)}
+    r = subprocess.run(["bash", str(c.w / "scripts/submit/submit_allowed.sh"), str(script)], capture_output=True, text=True, timeout=60, env=e)
+    assert r.returncode == 0 and c.sent()[-1]["env"]["GRIND_CHECKOUT"] == str(c.w), r.stdout + r.stderr
+    if not in_job:
+        del e["SLURM_JOB_ID"]
+    c.set("1000", state="COMPLETED")
+    r = subprocess.run(["bash", str(c.w / "scripts/submit/grind_control.sh"), "status"], capture_output=True, text=True, timeout=60, env=e)
+    assert str(other) not in r.stdout + r.stderr and "node_guard.sh" not in r.stderr, r.stderr
+
+
 # ---- dry run ---------------------------------------------------------------------------------------
 @pytest.mark.parametrize("phase, n_slices", [("survey", 8), ("hamo", 40), ("lamo", 75)])
 def test_dry_run_prints_every_job_and_changes_nothing(c, phase, n_slices, monkeypatch):
@@ -312,14 +353,17 @@ def test_estimates(c):
 
 
 # ---- gate reuse ------------------------------------------------------------------------------------
-def write_gate(c, mark=None, gate=None, prov=None, name="g") -> Path:
+GATE_IDS = gp.read_ids(H / "gate_images20.txt")[:5]
+
+
+def write_gate(c, mark=None, gate=None, prov=None, name="g", phase="survey", ids=GATE_IDS) -> Path:
     d = Path(c.cfg["OUTPUT_ROOT"]) / "engine_gate" / name
     d.mkdir(parents=True)
     commit = c.git("rev-parse", "--short", "HEAD")
-    (d / "gate_ok.json").write_text(json.dumps({"phase": "survey", "shape": "icq1024", "commit": commit, "checkout": str(c.w), **(mark or {})}))
-    (d / "survey_gate.json").write_text(json.dumps({"verdict": "PASS", "licenses_grind": True,
-                                                    "provenance": {"phase": "survey", "code_commit": commit, **(prov or {})}, **(gate or {})}))
-    return d / "survey_gate.json"
+    (d / "gate_ok.json").write_text(json.dumps({"phase": phase, "shape": "icq1024", "commit": commit, "checkout": str(c.w), **(mark or {})}))
+    (d / gp.gate_json(phase)).write_text(json.dumps({"verdict": "PASS", "licenses_grind": True, "images": [{"image_id": i} for i in ids],
+                                                     "provenance": {"phase": phase, "code_commit": commit, **(prov or {})}, **(gate or {})}))
+    return d / gp.gate_json(phase)
 
 
 def test_a_valid_gate_is_reused(c):
@@ -332,10 +376,19 @@ def test_a_valid_gate_is_reused(c):
 
 @pytest.mark.parametrize("bad", [{"mark": {"shape": "icq0512"}}, {"mark": {"phase": "hamo"}}, {"mark": {"commit": "zzz"}},
                                  {"mark": {"checkout": "/elsewhere"}}, {"gate": {"verdict": "FAIL"}}, {"gate": {"licenses_grind": False}},
-                                 {"prov": {"code_commit": "zzz"}}, {"prov": {"phase": "hamo"}}])
+                                 {"prov": {"code_commit": "zzz"}}, {"prov": {"phase": "hamo"}}, {"ids": []}, {"ids": [*GATE_IDS[:4], "X"]}])
 def test_any_other_gate_is_run_again(c, bad):
     write_gate(c, **bad)
     assert c.start()["steps"][0]["key"] == "gate"
+
+
+def test_a_hamo_gate_counts_only_with_exactly_its_images(c):
+    ids = gp.read_ids(H / "gate_images_hamo.txt")
+    write_gate(c, phase="hamo", ids=[f"X{i}" for i in range(5)], name="a")
+    write_gate(c, phase="hamo", ids=ids[:4], name="b")
+    assert gp.find_gate(c.cfg, "hamo", "icq1024", c.git("rev-parse", "--short", "HEAD"), c.w) is None
+    g = write_gate(c, phase="hamo", ids=ids, name="c")
+    assert gp.find_gate(c.cfg, "hamo", "icq1024", c.git("rev-parse", "--short", "HEAD"), c.w) == g
 
 
 def test_a_gate_without_its_exit_0_mark_is_not_reused(c):
@@ -465,7 +518,7 @@ def test_a_repeated_gate_gets_a_new_name_everywhere(c):
     (lambda c: Path(c.cfg["STOP_FILE"]).write_text("why\n"), "STOP file"),
     (lambda c: c.mp.setenv("FAKE_DRAINED", "n002 n004"), "drained"),
     (lambda c: (c.git("commit", "-qm", "x", "--allow-empty")), "one code version"),
-    (lambda c: (c.set("50", node="n006"), c.set("51", node="n008")), "node limit"),
+    (lambda c: (c.set("50", node="n006"), c.set("51", node="n008")), "needs 1 node.s., my other jobs leave 0; try later"),
     (lambda c: c.set("50", comment="shape_grind"), "another grind"),
 ])
 def test_resume_refuses_and_submits_nothing(c, make, message):
@@ -476,6 +529,39 @@ def test_resume_refuses_and_submits_nothing(c, make, message):
     with pytest.raises(gp.PlanError, match=message):
         c.resume()
     assert len(c.sent()) == n
+
+
+def test_resume_counts_the_chains_that_become_ready_later(c):
+    """The gate ended early and another job took a node meanwhile: one job could start now, but two after the gate."""
+    c.start()
+    c.run_until({"gate": ("FAILED", 6)})
+    c.set("50", node="n004")
+    with pytest.raises(gp.PlanError, match="needs 2 node"):
+        c.resume()
+    c.set("50", state="COMPLETED")
+    c.resume()
+    assert c.run_until() == 2 and set(states(c).values()) == {"done"}
+
+
+def test_resume_of_the_last_steps_needs_one_node(c):
+    c.start()
+    c.run_until({"crater": ("FAILED", 6)})
+    c.set("50", node="n004")
+    c.set("51", node="n006")
+    with pytest.raises(gp.PlanError, match="needs 1 node"):
+        c.resume()
+    c.set("51", state="COMPLETED")
+    c.resume()
+    assert c.run_until() == 1 and set(states(c).values()) == {"done"}
+
+
+def test_a_submission_without_answer_is_a_clean_message(monkeypatch):
+    def no_answer(cmd, **kw):
+        raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+
+    monkeypatch.setattr(gp.subprocess, "run", no_answer)
+    with pytest.raises(gp.PlanError, match="no answer in 180 s"):
+        gp.run_cmd(["sbatch", "x"])
 
 
 def test_a_crash_between_sbatch_and_the_state_file_loses_no_job(c):

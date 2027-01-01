@@ -737,3 +737,71 @@ def test_common_pass_stops_if_a_256_image_is_lost(tmp_path):
     _manifest(tmp_path, "icq1024", {"A": "PASS", "B": "FLAGGED"})
     out = tmp_path / "common.csv"
     assert cp.main(["--geometry-root", str(tmp_path), "--out", str(out)]) == 3 and not out.exists()
+
+
+# ---- a product belongs to one run (grind_v3.sh --run) -------------------------------------------------
+GRIND = ROOT / "scripts/submit/grind_v3/grind_v3.sh"
+
+
+def claim(tmp_path, run: str, job: str = "5") -> subprocess.CompletedProcess:
+    text = GRIND.read_text()
+    block = text[text.index('if [ -n "$RUN" ]; then'):text.index("must 60 mkdir -p $F ")]
+    (tmp_path / "golden").mkdir(exist_ok=True)
+    return sh(f"V={tmp_path}/v; GOLDEN_ROOT={tmp_path}/golden; PHASE=survey; RUN={run}\n{block}\necho GO", "icq1024", SLURM_JOB_ID=job)
+
+
+def test_the_first_slice_makes_the_product_and_only_its_run_may_add_to_it(tmp_path):
+    for job in ("5", "6"):
+        r = claim(tmp_path, "run_a", job)
+        assert r.returncode == 0 and "GO" in r.stdout, r.stdout + r.stderr
+    r = claim(tmp_path, "run_b")
+    assert r.returncode == 1 and "never mixed" in r.stdout and "GO" not in r.stdout
+    assert (tmp_path / "v/run_id").read_text() == "run_a\n" and sorted(p.name for p in tmp_path.iterdir()) == ["golden", "v"]
+
+
+def test_a_product_without_run_id_or_with_cubes_is_refused(tmp_path):
+    (tmp_path / "v").mkdir()
+    assert claim(tmp_path, "run_a").returncode == 1 and not list((tmp_path / "v").iterdir())
+    (tmp_path / "v").rmdir()
+    (tmp_path / "golden").mkdir(exist_ok=True)
+    (tmp_path / "golden/survey_binned_icq1024_i70_e70_grv221108_v3_nocut.parquet").write_text("")
+    r = claim(tmp_path, "run_a")
+    assert r.returncode == 1 and "no overwrite" in r.stdout and not (tmp_path / "v").exists()
+
+
+def test_two_first_slices_at_once_make_one_product(tmp_path):
+    """The other slice creates the product between this one's look and its rename."""
+    text = GRIND.read_text()
+    block = text[text.index('if [ -n "$RUN" ]; then'):text.index("must 60 mkdir -p $F ")]
+    (tmp_path / "golden").mkdir()
+    race = f'mkdir () {{ command mkdir "$@"; command mkdir -p {tmp_path}/v; echo run_a > {tmp_path}/v/run_id; }}'
+    r = sh(f"V={tmp_path}/v; GOLDEN_ROOT={tmp_path}/golden; PHASE=survey; RUN=run_a\n{race}\n{block}\necho GO", "icq1024", SLURM_JOB_ID="5")
+    assert r.returncode == 0 and "GO" in r.stdout, r.stdout + r.stderr
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["golden", "v"] and [p.name for p in (tmp_path / "v").iterdir()] == ["run_id"]
+
+
+# ---- small things a mutation test found unguarded ------------------------------------------------------
+def test_one_worker_per_core():
+    text = GRIND.read_text()
+    assert "N=${SLURM_CPUS_PER_TASK:-8}" in text and "--workers $N " in text and not re.search(r"--workers \d", text)
+
+
+def test_the_crater_check_reads_its_images_from_a_file(tmp_path):
+    line = next(x for x in (ROOT / "scripts/submit/submit_crater_check.sh").read_text().splitlines() if 'IDS="$*"' in x)
+    (tmp_path / "ids").write_text("# comment\nA\nB\n")
+    (tmp_path / "none").write_text("# comment\n")
+
+    def ids(arg):
+        return subprocess.run(["bash", "-uc", f"set -- {arg}\n{line}\necho $IDS"], capture_output=True, text=True)
+
+    assert ids(f"@{tmp_path}/ids").stdout == "A B\n" and ids("C D").stdout == "C D\n"
+    assert ids(f"@{tmp_path}/none").returncode == 1
+
+
+def test_cubes_stop_if_the_common_list_check_fails():
+    text = (ROOT / "scripts/submit/grind_v3/cubes_v3.sh").read_text()
+    line = re.search(r"^\[ \$PHASE != survey \] .*\\\n.*$", text, re.M)[0]
+    for shape, rc, want in (("icq1024", 3, 1), ("icq1024", 0, 0), ("icq0256", 3, 0)):
+        r = subprocess.run(["bash", "-uc", f"must () {{ return {rc}; }}; PHASE=survey; SHAPE={shape}; GEOMETRY_ROOT=g; IMGS=i\n{line}\nexit 0"],
+                           capture_output=True, text=True)
+        assert r.returncode == want, r.stdout + r.stderr

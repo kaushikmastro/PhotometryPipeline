@@ -1104,7 +1104,8 @@ icq0256) -> cubes -> results table; then `status`, `resume`, `watch`. Full descr
 - **Where Prefect runs: never on the login node.** `grind_control.sh` called there submits itself as a 1-core job of < 1 min;
   in a job of your own (Jupyter terminal) it runs directly, and only there `watch` makes sense.
 - The stall, STOP-file, allowed-node and no-overwrite rules are those of the shell scripts; `resume` repeats an early end once,
-  a real failure only with `--retry-failed`.
+  a real failure only with `--retry-failed`. A product belongs to one run (`<product>/run_id`, checked by every slice); a
+  Survey 512 or 1024 run gets its cubes only once the other shapes are finished (warning at start).
 - HAMO/LAMO: gate images `grind_v3/gate_images_{hamo,lamo}.txt` (5 each, the direction-test images); their gates have never
   passed (bug log #4). The cube builder has never run on their size (about 5.5 and 9.3 Gpx; Survey 0.97).
 - `golden_results_table.py` writes the 12 fits per cube with the fit code of `refit_hapke_regions.py` (`fit_cases`, shared).
