@@ -1,4 +1,4 @@
-"""After a v3 Survey grind (any DSK of the grv221108 set): orientation manifest, reconciliation (every raw image either has
+"""After a v3 grind of one phase (any DSK of the grv221108 set): orientation manifest, reconciliation (every raw image either has
 geometry or a reason), provenance consistency over all parquets and sidecars, and the
 fixed-seed pick of 40 PASS images not used in any earlier registration/crater/compare check
 (icq0256), or the crater images of an earlier grind (--crater-list). With --shape the loaded DSK
@@ -25,6 +25,7 @@ PROV_KEYS = ("code_commit", "kernel_fingerprint", "metakernel_sha256", "kernels"
 
 p = argparse.ArgumentParser()
 p.add_argument("--v3", type=Path, required=True)
+p.add_argument("--phase", default="survey", choices=("survey", "hamo", "lamo"))
 p.add_argument("--all-ids", type=Path, required=True)
 p.add_argument("--used-before", type=Path, required=True)
 p.add_argument("--uncovered", type=Path, required=True, help="CK census list (engine rule)")
@@ -38,7 +39,7 @@ p.add_argument("--expect-commit", help="code_commit every image must carry")
 a = p.parse_args()
 assert "login" not in socket.gethostname(), "compute node only"
 a.out.mkdir(parents=True, exist_ok=False)
-F = a.v3 / "survey"
+F = a.v3 / a.phase
 
 if (a.v3 / "orientation_manifest.csv").exists():
     sys.exit(f"{a.v3}/orientation_manifest.csv exists (no overwrite)")
@@ -60,7 +61,7 @@ for f in sorted(glob.glob(str(a.v3 / "logs" / "failures_*.txt"))):
             path, msg = line.rstrip("\n").split(",", 1)
             reason[Path(path).stem] = msg.strip()
 unc = pd.read_csv(a.uncovered, comment="#")
-unc_ids = set(unc.loc[unc["phase"] == "survey", "image_id"])
+unc_ids = set(unc.loc[unc["phase"] == a.phase, "image_id"])
 missing = [i for i in all_ids if i not in have_pq or i not in have_js]
 miss_rows = [{"image_id": i, "has_parquet": i in have_pq, "has_sidecar": i in have_js,
               "in_ck_census_uncovered": i in unc_ids, "reason": reason.get(i, "no failure logged")}
@@ -106,6 +107,8 @@ if dsks != {f"dawn_vesta_grv_{a.shape}_v1.bds"}:
 pair_dsks = {KNOWN_SHAPE_POLE_PAIRS.get((json.loads(v) or {}).get("dsk_sha256"), {}).get("dsk") for v in vals["shape_pole_pair"]}
 if pair_dsks != {f"dawn_vesta_grv_{a.shape}_v1.bds"}:      # by content (sha256), not by file name
     problems.append(f"DSK by sha256: {sorted(map(str, pair_dsks))}, expected only {a.shape}")
+if set(vals["phase"]) != {json.dumps(a.phase)}:
+    problems.append(f"phase {sorted(vals['phase'])}, expected {a.phase}")
 if a.expect_commit and set(vals["code_commit"]) != {json.dumps(a.expect_commit)}:
     problems.append(f"code_commit {sorted(vals['code_commit'])}, expected {a.expect_commit}")
 if {i for i in missing} != {i for i in all_ids if i in unc_ids}:
@@ -122,7 +125,7 @@ if a.reference_manifest:
         a.out / "status_changes_vs_reference.csv", index=False)
 
 summary = {
-    "shape": a.shape, "problems": problems, "status_changes_vs_reference": changes,
+    "phase": a.phase, "shape": a.shape, "problems": problems, "status_changes_vs_reference": changes,
     "reference_manifest": str(a.reference_manifest), "rows_per_image": nrows,
     "host": socket.gethostname(), "n_raw": len(all_ids), "n_parquet": len(have_pq), "n_sidecar": len(have_js),
     "n_manifest": len(m), "status_counts": m["status"].value_counts().to_dict(),

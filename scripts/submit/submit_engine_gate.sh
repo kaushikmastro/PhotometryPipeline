@@ -1,9 +1,7 @@
 #!/bin/bash
 #SBATCH --job-name=engine_gate
-#SBATCH --nodes=1 --ntasks=1 --cpus-per-task=4 --mem=24G
-#SBATCH --partition=main --qos=standard --time=12:00:00
+#SBATCH --nodes=1 --ntasks=1
 #SBATCH --comment=shape_grind --no-requeue
-#SBATCH --output=/home/kaushim07/photometry_mcmc_env/logs/engine_gate_%x_%j.out
 # usage: submit_allowed.sh -J gate_<name> scripts/submit/submit_engine_gate.sh [--shape icq0256|icq0512|icq1024] \
 #            [--checkout <dir>] <name> <phase> <images file> [<reference geometry dir> ...]
 # --shape: the DSK (default icq0256). --checkout: the worktree whose code and kernels/ are used
@@ -23,19 +21,18 @@
 # 9: the STOP file exists, ended cleanly; 6: out of
 # time (shape_common.sh). Submit with submit_allowed.sh (allowed nodes, at most 2 at once).
 set -u
-M=/home/kaushim07/photometry_mcmc_env
-SHAPE=icq0256; W=$M
+SHAPE=icq0256; W=${GRIND_CHECKOUT:-}
 while [[ "${1:-}" == --* ]]; do case "$1" in --shape) SHAPE=$2;; --checkout) W=$2;; *) echo "unknown option $1"; exit 1;; esac; shift 2; done
-. $W/scripts/submit/shape_common.sh
+[ -n "$W" ] || { echo "no checkout: submit with submit_allowed.sh or give --checkout <dir>"; exit 1; }
+PHASE=${2:-}; . $W/scripts/submit/shape_common.sh
 [ $# -ge 3 ] && [ -s "$3" ] || { echo "need <name> <phase> <images file> after the options, got: $*"; exit 1; }
 [[ " $*" == *" --"* ]] && { echo "options go before <name>: $*"; exit 1; }
 N=$1; PH=$2; LIST=$(realpath "$3"); shift 3; REFS="$*"
 guard_node
 cd $W
 hostname; git rev-parse HEAD; git status --porcelain -- src scripts kernels; echo "shape $SHAPE, $MK"
-D=/scratch/kaushim07/vesta_data
-R=$D/geometry/engine_gate_grv221108
-O=$M/outputs/engine_gate/$N
+R=$GEOMETRY_ROOT/engine_gate_grv221108
+O=$OUTPUT_ROOT/engine_gate/$N
 for p in $O $R/$N $R/$N.partial $R/${N}_outputs; do
   must 60 test -e $p && { echo "$p exists; use a new name (no overwrite)"; exit 1; }
 done
@@ -50,9 +47,9 @@ mkdir -p $RAW $L/lists
 mv_dir () { { [ -d "$2" ] && [ ! -e "$1" ]; } || mv -nT "$1" "$2"; [ -d "$2" ] && [ ! -e "$1" ]; }   # mv -n returns 0 even if it did nothing
 tocopy () { local s=$1 d=$2 f; must 60 mkdir -p "$d" || return 1
   for f in $(cd "$s" && find . -type f | sort); do put "$s/$f" "$d/${f#./}" || return 1; done; }
-for id in $IMGS; do for e in IMG LBL; do stage $D/calibrated_raw_images/$PH/$id.$e $RAW || exit 1; done; done
-source ~/miniforge3/etc/profile.d/conda.sh; conda activate photomc_env
-preflight $D/calibrated_raw_images/$PH/${IMGS%% *}.IMG $D/dtm/dawn_vesta_SPG20160901.tpc   # the latter: read by check_registration.py
+for id in $IMGS; do for e in IMG LBL; do stage $RAWS/$id.$e $RAW || exit 1; done; done
+source "$CONDA_SH"; conda activate "$CONDA_ENV"
+preflight $RAWS/${IMGS%% *}.IMG $SPG_PCK   # the latter: read by check_registration.py
 # pilot batches of <= 10; run_geometry counts the images already in the output dir too, so the
 # 20 Survey images pass ungated only because they are the fixed PILOT_IMAGES set
 i=0; for id in $IMGS; do echo $RAW/$id.IMG >> $L/lists/batch_$((i / 10)).txt; i=$((i + 1)); done
@@ -71,7 +68,7 @@ cp $L/data/geometry/gate/orientation_manifest.csv $O/ 2>/dev/null
 echo "$((T1 - T0)) $NIMG 4" > $O/trace_wall_s_nimg_workers.txt
 RC=${RC_T:-0}
 if [ "$PH" = survey ]; then
-  once 1800 python -u scripts/diagnostics/check_registration.py --catalog $M/outputs/pole_check/catalog.csv \
+  once 1800 python -u scripts/diagnostics/check_registration.py --catalog $POLE_CATALOG \
       --raw-dir $RAW --geometry-dir $G --metakernel $MK --images $IMGS --output-dir $O/check \
       || { echo "CHECK FAILED"; RC=1; }
   V=$(python -c "import json, sys; print(json.load(open(sys.argv[1]))['decision']['verdict'])" $O/check/fit.json)

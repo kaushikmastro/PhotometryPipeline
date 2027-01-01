@@ -1,9 +1,7 @@
 #!/bin/bash
 #SBATCH --job-name=grind_v3
-#SBATCH --nodes=1 --ntasks=1 --cpus-per-task=8 --mem=40G
-#SBATCH --partition=main --qos=standard --time=24:00:00
+#SBATCH --nodes=1 --ntasks=1
 #SBATCH --comment=shape_grind --no-requeue
-#SBATCH --output=/home/kaushim07/photometry_mcmc_env/logs/grind_v3_%x_%j.out
 # usage: submit_allowed.sh -J <shape>_s<k>p<p> scripts/submit/grind_v3/grind_v3.sh [--shape icq0256|icq0512|icq1024] \
 #            [--checkout <dir>] [--part <p>/<n>] <slice file (one image id per line)> <gate.json> <commit>
 # Full Survey grind into $F with one DSK of the grv221108 set (default icq0256), licensed by that
@@ -27,10 +25,10 @@
 # unreadable: STOP file written, pending jobs of this grind cancelled; resubmit nothing; 9 ended cleanly
 # because the STOP file exists (after the user removed it: submit the same slice again); 8 node not allowed (nothing was read).
 set -u
-M=/home/kaushim07/photometry_mcmc_env
-SHAPE=icq0256; W=$M; PART=1/1
-while [[ "${1:-}" == --* ]]; do case "$1" in --shape) SHAPE=$2;; --checkout) W=$2;; --part) PART=$2;; *) echo "unknown option $1"; exit 1;; esac; shift 2; done
+SHAPE=icq0256; PHASE=survey; W=${GRIND_CHECKOUT:-}; PART=1/1
+while [[ "${1:-}" == --* ]]; do case "$1" in --shape) SHAPE=$2;; --phase) PHASE=$2;; --checkout) W=$2;; --part) PART=$2;; *) echo "unknown option $1"; exit 1;; esac; shift 2; done
 [[ $PART =~ ^[1-9]/[1-9]$ && ${PART%/*} -le ${PART#*/} ]] || { echo "bad --part $PART"; exit 1; }
+[ -n "$W" ] || { echo "no checkout: submit with submit_allowed.sh or give --checkout <dir>"; exit 1; }
 . $W/scripts/submit/shape_common.sh
 [ $# = 3 ] || { echo "need exactly <slice file> <gate.json> <commit> after the options, got: $*"; exit 1; }
 SL=$1; GATE=$2; EXPECT=$3
@@ -41,13 +39,12 @@ cd $W
 hostname; git rev-parse HEAD; echo "shape $SHAPE, $MK"
 [ "$(git rev-parse --short HEAD)" = "$EXPECT" ] || { echo "HEAD is not $EXPECT"; exit 1; }
 [ -z "$(git status --porcelain -- src scripts kernels)" ] || { echo "dirty tree"; exit 1; }
-D=/scratch/kaushim07/vesta_data; RAWS=$D/calibrated_raw_images/survey
-V=$D/geometry/grv221108_${SHAPE}_v3; F=$V/survey; LG=$V/logs
+F=$V/$PHASE; LG=$V/logs; N=${SLURM_CPUS_PER_TASK:-8}        # one worker per core
 must 60 test -e $V/finalize && { echo "$V is finalized: a finished product is never added to"; exit 1; }
 must 60 mkdir -p $F $LG/batch_logs || { echo "cannot create $F"; exit 1; }
 S=$(basename $SL .txt); [ $PART = 1/1 ] || S=${S}_part${PART/\//of}
-J=$SLURM_JOB_ID; L=${TMPDIR:-/tmp}/grind_v3_$J; RAW=$L/data/calibrated_raw_images/survey
-SUB=geometry/grind; OUT=$L/data/$SUB/survey
+J=$SLURM_JOB_ID; L=${TMPDIR:-/tmp}/grind_v3_$J; RAW=$L/data/calibrated_raw_images/$PHASE
+SUB=geometry/grind; OUT=$L/data/$SUB/$PHASE
 mkdir -p $RAW $OUT $L/lists
 FAIL=$L/failures.txt; : > $FAIL
 ids=($(grep -v '^#' $SL | sed '/^$/d' | awk -v p=${PART%/*} -v n=${PART#*/} '(NR-1)%n==p-1'))
@@ -58,7 +55,7 @@ must 60 ls $F > $L/in_F.txt; grep "\.tmp\." $L/in_F.txt > $L/left.txt \
   && { echo "$(wc -l < $L/left.txt) leftover .tmp file(s) in $F, ignored (never counted as finished; the user deletes them):"; cat $L/left.txt; }
 echo "slice $S: ${#ids[@]} images, ${#todo[@]} to trace"
 [ ${#todo[@]} = 0 ] && { echo "nothing to do"; exit 0; }
-source ~/miniforge3/etc/profile.d/conda.sh; conda activate photomc_env
+source "$CONDA_SH"; conda activate "$CONDA_ENV"
 python -c "import sys, photometry_etl.etl.geometry_engine as g; print('code:', g.__file__); sys.exit(not g.__file__.startswith(sys.argv[1] + '/src/'))" $W || { echo "wrong package"; exit 1; }
 # all raw images of this slice (~2 MB each), so every storage target it needs is tried first
 pre=(); for id in "${todo[@]}"; do pre+=($RAWS/$id.IMG); done; preflight "${pre[@]}"
@@ -69,10 +66,10 @@ keep () { local p=$OUT/${1}_geometry.parquet j=$OUT/${1}_orientation.json
 add_line () { echo "$1" >> "$2"; }
 # a batch took at most 5,170 s with icq0256 (mostly copying; icq1024 traces about 2 x as long); no result after TRACE_S: exit 7
 trace () { exec python -u scripts/geometry/run_geometry.py --data-root $L/data --metakernel $MK --mode DSK256 \
-      --output-subdir $SUB --image-list $1 --workers 8 --registration-gate $GATE > $2 2>&1; }
+      --output-subdir $SUB --image-list $1 --workers $N --registration-gate $GATE > $2 2>&1; }
 for ((b = 0; b < ${#todo[@]}; b += NB)); do
   check_stop "before batch $b (submit the same slice again later)"
-  # a batch starts only if its worst case (tracer limit + copies + a 2 h wait for a hung process) fits, so SLURM never ends the job
+  # a batch starts only if its worst case (tracer limit + copies + the wait for a hung process) fits, so SLURM never ends the job
   time_left $((TRACE_S + COPY_S)) || { echo "OUT OF TIME before batch $b: submit the same slice again"; RC=6; break; }
   ids=("${todo[@]:b:NB}"); lst=$L/lists/b$b.txt; : > $lst
   for id in "${ids[@]}"; do stage $RAWS/$id.IMG $RAW && stage $RAWS/$id.LBL $RAW \
@@ -93,7 +90,7 @@ for ((b = 0; b < ${#todo[@]}; b += NB)); do
 done
 for id in ${RETRY[@]+"${RETRY[@]}"}; do
   if keep $id; then echo "late copy ok $id"; else echo "$id,copy_failed" >> $FAIL; RC=4; fi; done
-T1=$(date +%s); echo "slice $S trace wall $((T1 - T0)) s for ${#todo[@]} images, 8 workers"
+T1=$(date +%s); echo "slice $S trace wall $((T1 - T0)) s for ${#todo[@]} images, $N workers"
 must 60 add_line "$S $J ${#todo[@]} $((T1 - T0))" $LG/wall_s.txt
 put $FAIL $LG/failures_${S}_$J.txt || RC=4
 echo "failures:"; cat $FAIL

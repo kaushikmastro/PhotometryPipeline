@@ -1,7 +1,11 @@
-# Sourced by submit_engine_gate.sh and grind_v3/*.sh after they set SHAPE and W (checkout).
-# Sets MK (the shape's metakernel) and PYTHONPATH=$W/src; defines must, once, sha, put, stage, preflight, check_stop.
+# Sourced by submit_engine_gate.sh and grind_v3/*.sh after they set SHAPE, PHASE (default survey) and W (checkout).
+# Sets the config (configs/cluster.env), MK (the shape's metakernel), V (the product folder), RAWS (raw images) and
+# PYTHONPATH=$W/src; defines must, once, sha, put, stage, preflight, check_stop.
 # SHAPE: icq0256 (default of every script), icq0512 or icq1024.
 . $W/scripts/submit/node_guard.sh
+PHASE=${PHASE:-survey}; RAWS=$DATA_ROOT/calibrated_raw_images/$PHASE
+case $PHASE in survey) V=$GEOMETRY_ROOT/grv221108_${SHAPE}_v3;; hamo|lamo) V=$GEOMETRY_ROOT/grv221108_${SHAPE}_v3_$PHASE;;
+  *) echo "unknown phase '$PHASE' (survey, hamo, lamo)"; exit 1;; esac
 case $SHAPE in
   icq0256) MK=$W/kernels/dawn_vesta_grv221108_v1.tm;;
   icq0512|icq1024) MK=$W/kernels/dawn_vesta_grv221108_${SHAPE}_v1.tm;;
@@ -14,19 +18,18 @@ _dsk=$(sed -n '/^ *\\begindata/,/^ *\\begintext/p' "$MK" | grep -o "[^/']*\.bds"
 export PYTHONPATH=$W/src       # the package is installed editable from the main checkout
 # --- /scratch access: every one goes through must() (or sha, put, stage, preflight, built on it).
 # Rule (user, Dec 30 2026). After a timeout the process is killed; then
-#   it ends within 2 h (usually at once): a stall. Logged, tried again, at most 2 retries of the same access;
-#   still alive after 2 h:                a real hang.
+#   it ends within HANG_WAIT (usually at once): a stall. Logged, tried again, at most 2 retries of the same access;
+#   still alive after that:                 a real hang.
 # A real hang, 3 stalled files in a row, 10 in one hour (all jobs together), or a third stall of
 # the same access STOPS the grind (stop7): write the STOP file ($STOP_FILE, node_guard.sh), cancel the
 # PENDING jobs of these scripts, print STOP, hold this job until the hung process is gone or the job's
 # time is nearly up (leaving earlier makes SLURM drain the node), then exit 7. A RUNNING job is never
 # cancelled: a stuck process there could drain its node. The others see the STOP file before their next
 # file, batch or program (check_stop) and end by themselves with exit 9. Only the user removes the file.
-# Exit 6: too little of the job's time is left for the next access, its kill, the 2 h wait and the stop;
+# Exit 6: too little of the job's time is left for the next access, its kill, the wait and the stop;
 # nothing is wrong, submit the same slice again.
 # Never call these in $(...) or a pipe: the exit would end only that subshell.
-STALL_LOG=${STALL_LOG:-/home/kaushim07/photometry_mcmc_env/logs/scratch_stalls.txt}   # one line per stall
-KILL_WAIT=${KILL_WAIT:-60}; HANG_WAIT=${HANG_WAIT:-7200}; END_MARGIN=600; HOLD_END=${HOLD_END:-120}
+END_MARGIN=600; HOLD_END=${HOLD_END:-120}        # STALL_LOG (one line per stall), KILL_WAIT, HANG_WAIT: configs/cluster.env
 ROW=0; STALLED=0; ALIVE=; WAITED=0
 _tree () { local c; echo $1; for c in $(pgrep -P $1); do _tree $c; done; }                # a pid and its descendants
 _alive () { local f s; for f in /proc/$1/task/[0-9]*/stat; do                    # any thread that is not a zombie
@@ -65,14 +68,14 @@ stop7 () { local a=$ALIVE
   { echo "$(date '+%F %T') job ${SLURM_JOB_ID:-none} $(hostname -s): $1" >> "$STOP_FILE" || echo "CANNOT WRITE $STOP_FILE: running jobs will not stop"
     echo "STOP on $(hostname -s): $1. Submit nothing; tell the user. STOP file: $STOP_FILE"
     cancel_pending; ALIVE=$a; [ -z "$a" ] || _hold; } >&2; exit 7; }
-# time_left <seconds>: is there time for a limit of <seconds>, the kill, the 2 h wait and the stop?
+# time_left <seconds>: is there time for a limit of <seconds>, the kill, the wait and the stop?
 time_left () { [ $(_left) -ge $(($1 + KILL_WAIT + HANG_WAIT + END_MARGIN)) ]; }
 _need_time () { time_left $1 || { echo "OUT OF TIME: less than $1 s + kill and hang time left in this job; submit it again (a gate under a new name; finalize, cubes: see After an early end in the README) (${*:2})" >&2; exit 6; }; }
 # new_file: the next access belongs to another file; a file without a stall ends the row of stalled ones.
 # put, stage and sha are one file each (IN_FILE); any other must() is a file of its own.
 new_file () { check_stop "before the next file"; [ $STALLED = 1 ] || ROW=0; STALLED=0; }
 _log () { echo "$(date '+%s %F %T') $1 job ${SLURM_JOB_ID:-none} $(hostname -s) $2" | tee -a "$STALL_LOG" >&2; }
-# _ended <command>: after a timeout: returns once the process is gone, stops everything if it is not after 2 h
+# _ended <command>: after a timeout: returns once the process is gone, stops everything if it is not after HANG_WAIT
 _ended () { local t=$SECONDS; WAITED=0; [ -n "$ALIVE" ] || return 0
   _log slow "pid$ALIVE alive $KILL_WAIT s after kill -9, waiting up to $HANG_WAIT s: $1 (open files: ${HUNG_FD:-none})"
   _wait_gone $HANG_WAIT 2 || stop7 "HANG, pid$ALIVE still alive $HANG_WAIT s after kill -9: $1 (open files: ${HUNG_FD:-none})"

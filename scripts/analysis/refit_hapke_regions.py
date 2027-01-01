@@ -191,6 +191,41 @@ def _git_commit() -> str:
     return c + ("+dirty-src" if git("status", "--porcelain", "--", "src") else "")
 
 
+def fit_cases(cube: Path, workers: int):
+    """Yields (case, weighting, values, edges) for the 12 fits of one cube (docstring, "Procedure")."""
+    _init(str(cube))
+    df = pd.read_parquet(cube)
+    obs, std, n, iqr = (df[c].to_numpy() for c in ("mean_iof", "std_iof", "n_pixels", "iqr_iof"))
+    weights = {"statistical": Weighting.statistical(n, std),
+               "robust_binned": Weighting.robust_binned(n, iqr),
+               "uniform": Weighting.uniform(len(obs))}
+    with ProcessPoolExecutor(max_workers=workers, initializer=_init,
+                             initargs=(str(cube),)) as pool:
+        for case in CASES:
+            fits = {w: multistart(pool, case, weights[w]) for w in WEIGHTINGS}
+            resid_stat = obs - predict(case, fits["statistical"]["fitted"])
+            floor = Weighting.derive_systematic_floor(
+                residuals=resid_stat, group_by=df["mean_incidence"].to_numpy(),
+                n_bins=FLOOR_BINS)
+            fits["floor"] = multistart(pool, case,
+                                       weights["statistical"].with_systematic_floor(floor=floor))
+            for wname, r in fits.items():
+                resid = obs - predict(case, r["fitted"])
+                cv = 100 * np.sqrt(np.mean(resid ** 2)) / obs.mean()
+                vals = {"n_bins": float(len(obs))}
+                for p in PARAMS:
+                    if p in r["fitted"]:
+                        vals[p] = float(r["fitted"][p])
+                        vals[f"{p}_err"] = float(r["errors"].get(p, math.nan))
+                vals.update(chi2_nu=r["chi2_nu"], cost=r["objective"],
+                            cv_rmse_pct=float(cv),
+                            frms_pct=float(100 * np.sqrt(np.mean((resid / obs) ** 2))),
+                            budget_cv_total_pct=float(cv))
+                if wname == "floor":
+                    vals["systematic_floor_iof"] = float(floor)
+                yield case, wname, vals, r["edges"]
+
+
 def cmd_fit(a) -> int:
     host = socket.gethostname()
     if host.startswith("login"):
@@ -216,51 +251,22 @@ def cmd_fit(a) -> int:
               "cube_sha256": hashlib.sha256(cube.read_bytes()).hexdigest(),
               "src_commit": _git_commit(), "host": host,
               "refit_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
-    _init(str(cube))
-    df = pd.read_parquet(cube)
-    obs, std, n, iqr = (df[c].to_numpy() for c in ("mean_iof", "std_iof", "n_pixels", "iqr_iof"))
-    weights = {"statistical": Weighting.statistical(n, std),
-               "robust_binned": Weighting.robust_binned(n, iqr),
-               "uniform": Weighting.uniform(len(obs))}
     out = []
-    with ProcessPoolExecutor(max_workers=a.workers, initializer=_init,
-                             initargs=(str(cube),)) as pool:
-        for case in CASES:
-            fits = {w: multistart(pool, case, weights[w]) for w in WEIGHTINGS}
-            resid_stat = obs - predict(case, fits["statistical"]["fitted"])
-            floor = Weighting.derive_systematic_floor(
-                residuals=resid_stat, group_by=df["mean_incidence"].to_numpy(),
-                n_bins=FLOOR_BINS)
-            fits["floor"] = multistart(pool, case,
-                                       weights["statistical"].with_systematic_floor(floor=floor))
-            for wname, r in fits.items():
-                resid = obs - predict(case, r["fitted"])
-                cv = 100 * np.sqrt(np.mean(resid ** 2)) / obs.mean()
-                vals = {"n_bins": float(len(obs))}
-                for p in PARAMS:
-                    if p in r["fitted"]:
-                        vals[p] = float(r["fitted"][p])
-                        vals[f"{p}_err"] = float(r["errors"].get(p, math.nan))
-                vals.update(chi2_nu=r["chi2_nu"], cost=r["objective"],
-                            cv_rmse_pct=float(cv),
-                            frms_pct=float(100 * np.sqrt(np.mean((resid / obs) ** 2))),
-                            budget_cv_total_pct=float(cv))
-                if wname == "floor":
-                    vals["systematic_floor_iof"] = float(floor)
-                rows = compare(a.region, case, wname, vals, nb_rows[(case, wname)], common)
-                edges_nb = {p: nb_rows[(case, wname)].get(f"{p}_edge", "") for p in PARAMS}
-                for p, hit in r["edges"].items():
-                    rows.append(dict(common, region=a.region, case=case, weighting=wname,
-                                     quantity=f"{p}_edge", notebook_value=edges_nb.get(p, ""),
-                                     refit_value=str(hit), diff_refit_minus_notebook="",
-                                     notebook_sigma="", diff_over_sigma="",
-                                     print_resolution="",
-                                     flag="" if edges_nb.get(p, "") in ("", str(hit))
-                                     else "edge differs"))
-                out.extend(rows)
-                print(f"region {a.region} {case} {wname}: "
-                      + ", ".join(f"{p}={r['fitted'][p]:.6f}" for p in PARAMS if p in r["fitted"])
-                      + f", chi2_nu={r['chi2_nu']:.6f}", flush=True)
+    for case, wname, vals, edges in fit_cases(cube, a.workers):
+        rows = compare(a.region, case, wname, vals, nb_rows[(case, wname)], common)
+        edges_nb = {p: nb_rows[(case, wname)].get(f"{p}_edge", "") for p in PARAMS}
+        for p, hit in edges.items():
+            rows.append(dict(common, region=a.region, case=case, weighting=wname,
+                             quantity=f"{p}_edge", notebook_value=edges_nb.get(p, ""),
+                             refit_value=str(hit), diff_refit_minus_notebook="",
+                             notebook_sigma="", diff_over_sigma="",
+                             print_resolution="",
+                             flag="" if edges_nb.get(p, "") in ("", str(hit))
+                             else "edge differs"))
+        out.extend(rows)
+        print(f"region {a.region} {case} {wname}: "
+              + ", ".join(f"{p}={vals[p]:.6f}" for p in PARAMS if p in vals)
+              + f", chi2_nu={vals['chi2_nu']:.6f}", flush=True)
     with open(a.output, "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=FIELDS)
         w.writeheader()
