@@ -116,6 +116,16 @@ def test_guard_node(host, running, nodes, ok):
     assert ("REACHED" in r.stdout) is ok and r.returncode == (0 if ok else 8), r.stdout + r.stderr
 
 
+@pytest.mark.parametrize("frees, ok", [(True, True), (False, False)])
+def test_guard_node_waits_for_a_node_and_counts_again(tmp_path, frees, ok):
+    """Over the limit at first: goes on only if a later count is within the limit, refuses after GUARD_WAIT."""
+    (tmp_path / "q").write_text("c048\nc020\nc014\n")
+    body = (f"hostname () {{ echo c048; }}\nsqueue () {{ cat {tmp_path}/q; }}\n"
+            f"sleep () {{ command sleep 1; {f'echo c048 > {tmp_path}/q' if frees else ':'}; }}\nguard_node; echo REACHED")
+    r = sh(body, GRIND_NODES="", GUARD_WAIT="2")
+    assert "waiting" in r.stdout and ("REACHED" in r.stdout) is ok and r.returncode == (0 if ok else 8), r.stdout + r.stderr
+
+
 def test_guard_node_refuses_if_the_nodes_cannot_be_counted():
     r = sh("hostname () { echo c048; }\nsqueue () { return 1; }\nguard_node; echo REACHED", GRIND_NODES="")
     assert r.returncode == 8 and "REACHED" not in r.stdout
