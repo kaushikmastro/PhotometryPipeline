@@ -1,42 +1,73 @@
-# Survey v3 grind: icq0256 (Dec 27-28 2026) and icq0512 / icq1024
+# Geometry grind with a grv221108 shape (Survey, HAMO, LAMO; icq0256, icq0512, icq1024)
 
-**Now:** the scripts take the DSK as `--shape icq0256|icq0512|icq1024` (default icq0256) and the
-worktree to run from as `--checkout` (gate and grind must use the same one). Shared helpers:
-`../shape_common.sh`. The three weaknesses listed at the end are fixed: per-batch logs are kept in
-`<v3>/logs/batch_logs/`, a local output is deleted only after its copy is verified (sha256), and an
-image without output for any reason but missing FC2 pointing gives exit 5.
+## One command
+
+    scripts/submit/grind_control.sh start --phase survey --shape 1024 --dry-run      # prints every job, submits nothing
+    scripts/submit/grind_control.sh start --phase survey --shape 1024 [--nodes 2] [--mem 16G] [--cores 8]
+    scripts/submit/grind_control.sh status [--run <id>]
+    scripts/submit/grind_control.sh resume [--run <id>] [--retry-failed]
+    scripts/submit/grind_control.sh watch  [--run <id>]      # in a job of your own, e.g. a Jupyter terminal
+
+It submits gate (reused if a finished one has the same phase, shape, commit and checkout) -> slices -> finalize ->
+crater check -> (Survey, not icq0256: images PASS in all three shapes) -> four cubes -> results table (12 Hapke fits per
+cube). `--mem` and `--cores` are those of one slice job; one worker per core.
+
+- **Settings: `configs/cluster.env`, the only file to edit** on another cluster or account (partition, allowed nodes, node
+  limit, memory, cores and time per step, all paths). Exception: the kernel paths inside `kernels/*.tm`.
+- **SLURM holds the order** (`afterok`); nothing has to stay alive after `start`. The slices form as many chains as nodes
+  may be used (slice k waits for slice k - n), so never more jobs can start than `MAX_NODES` allows, other jobs of yours
+  (Jupyter) included.
+- **Where it runs.** On the login node the command submits itself as a short job (1 core, < 1 min, on a node already in use
+  if there is one), waits and prints its log; `status` is plain shell. Inside a job it runs directly. `start`, `resume` and
+  `watch` are a Prefect flow (`orchestrated-grind` in `scripts/prefect/prefect_grind_phase_flow.py`); `--no-prefect` does the
+  same without Prefect, e.g. when its server does not answer.
+- **State:** `outputs/grind_runs/<run>/` (`state.json`, slice lists, crater JSON, common image list, `results_*.csv`).
+- **start refuses** if: STOP file, a drained allowed node (`--drained-ok`), uncommitted `src`, `scripts` or `kernels`, another
+  grind in the queue, no free node, or the product folder or a cube exists already.
+- **resume** leaves finished and running jobs alone and resubmits what ended early and everything after it: once without asking
+  for exit 6, 8, 9, TIMEOUT, NODE_FAIL or CANCELLED. Any other failure (exit 1-5, 7, out of memory) needs `--retry-failed`
+  after you have looked at it. Same commit and checkout only. A repeated gate gets a new name (`_r2`).
+  Finalize, cubes: see "After an early end".
+
+Code: `scripts/prefect/grind_plan.py` (no Prefect in it); tests `tests/test_grind_plan.py` with a fake SLURM.
+
+## The steps by hand
+
+The scripts take the DSK as `--shape icq0256|icq0512|icq1024` (default icq0256), the phase as `--phase` (default survey)
+and the worktree as `--checkout` (default: the one `submit_allowed.sh` belongs to; gate and grind must use the same one).
+Shared helpers: `../shape_common.sh`.
 
 1. gate: `../submit_allowed.sh ../submit_engine_gate.sh --shape <q> --checkout <dir> <name> survey gate_images20.txt`
 2. grind: `../submit_allowed.sh grind_v3.sh --shape <q> --checkout <dir> [--part p/n] slice_<k>.txt <gate.json> <commit>`
 3. `../submit_allowed.sh finalize_v3.sh --shape <q> --checkout <dir> <commit>`, then `../submit_crater_check.sh`
    on `crater_images_40_seed20261227.txt` (the 40 images of icq0256)
-4. `common_pass.py`: images with orientation PASS in all three shapes; stops unless they are the
-   icq0256 PASS images. `cubes_v3.sh --shape <q> --checkout <dir> <that list>`
+4. `common_list.sh <new csv>` (Survey): images with orientation PASS in all three shapes; stops unless they are the
+   icq0256 PASS images. `cubes_v3.sh --shape <q> --checkout <dir> <that list>`; `results_v3.sh --shape <q> <new csv>`
 
 Absolute paths for the slice, image list and gate files; options before the other arguments.
 
 Submit with `../submit_allowed.sh` in place of `sbatch`. It lists my jobs, refuses if they use (or could
-use) more than 2 nodes, and lets SLURM take whichever of the 11 allowed even nodes (`../node_guard.sh`) is
+use) more than `MAX_NODES` nodes, and lets SLURM take whichever of the allowed nodes (`configs/cluster.env`) is
 free first; the job checks both again when it starts (exit 8). Reason: on Dec 30 2026 the odd-numbered nodes
 hung on Lustre OSTs 18-23, and SLURM drains the node of a job with a hung access.
 
-An access to `/scratch` that exceeds its limit is killed. The job then waits up to 2 h for the process to end
+An access to `/scratch` that exceeds its limit is killed. The job then waits up to `HANG_WAIT` (4 h) for the process to end
 (leaving earlier makes SLURM drain the node). Ended: a stall, logged in `logs/scratch_stalls.txt` and tried again, at
-most twice. A real hang (still alive after 2 h), 3 stalled files in a row, 10 in an hour over all jobs, or a
-third stall of the same access stops the grind: the job writes the STOP file `logs/STOP_shape_grind` (main checkout),
+most twice. A real hang (still alive after that), 3 stalled files in a row, 10 in an hour over all jobs, or a
+third stall of the same access stops the grind: the job writes the STOP file `logs/STOP_shape_grind`,
 cancels the PENDING jobs of these scripts (`--comment=shape_grind`), prints STOP with the file name, holds until the
 hung process is gone or its time is nearly up, and exits 7. Running jobs are never cancelled: they see the STOP file
 before their next file, batch or program and end by themselves (exit 9; NFS may show it up to about a minute late).
 While the STOP file exists nothing can be submitted and no job starts. Only the user removes it.
 The tracer (3 h per batch) and the checks (0.5-1 h) are not retried: exit 7, with STOP file.
-Exit 6: not enough of the job's time is left for the next step, a 2 h wait and the stop before SLURM ends it; submit the same slice
+Exit 6: not enough of the job's time is left for the next step, the wait for a hung process and the stop before SLURM ends it; submit the same slice
 again. `--no-requeue`: SLURM never restarts a job by itself. `.tmp` files of killed copies are listed and
 ignored, never counted as finished and never deleted by the scripts.
 
 After an early end (exit 6, 7 or 9; for 7 and 9 first the user removes the STOP file): grind and crater check: submit the
 same command again. Gate: again under a new name; a PASS JSON counts only if its job ended with exit 0. `finalize_v3.sh`
 and `cubes_v3.sh` refuse to start while their own output exists, and nothing deletes it: the user first moves away
-`outputs/grind_v3/finalize_<shape>`, `<v3>/finalize` and `<v3>/orientation_manifest.csv`, or the cubes of that shape
+`outputs/grind_v3/finalize_<shape>[_<phase>]`, `<v3>/finalize` and `<v3>/orientation_manifest.csv`, or the cubes of that shape
 already in `golden/`.
 
 Test of the grind script with a stub tracer: `tests/grind_v3_smoke.sh` (`pytest --run-slow`).

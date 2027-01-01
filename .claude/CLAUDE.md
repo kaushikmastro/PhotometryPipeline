@@ -1088,6 +1088,28 @@ Case 1, floor weighting (statistical weighting: results file):
   cube whose geometry directory is not its label's DSK and a control with a missing notebook value (added
   after the run; the review checked the run's inputs directly).
 
+## Orchestrated grind (Jan 2027, branch `feat/orchestrated-grind`)
+
+`scripts/submit/grind_control.sh start --phase <survey|hamo|lamo> --shape <256|512|1024> [--nodes --mem --cores] [--dry-run]`
+submits a whole grind: gate (reused if valid) -> slices -> finalize -> crater check -> common image list (Survey, not
+icq0256) -> cubes -> results table; then `status`, `resume`, `watch`. Full description:
+`scripts/submit/grind_v3/README.md`.
+
+- **Cluster settings only in `configs/cluster.env`** (partition, allowed nodes, `MAX_NODES=2`, even nodes only, memory / cores /
+  time per step, paths). Never put a path or node name into the grind scripts or the planner
+  (`test_no_path_or_node_name_outside_the_config`). Exception: kernel paths in `kernels/*.tm` (part of the fingerprint).
+- Order and node limit are SLURM dependencies, so a run survives the end of Prefect or a session. Plan, submission and resume
+  rules: `scripts/prefect/grind_plan.py` (standard library only); `prefect_grind_phase_flow.py` wraps it as the flow
+  `orchestrated-grind` (the old `grind-phase` flow is unchanged).
+- **Where Prefect runs: never on the login node.** `grind_control.sh` called there submits itself as a 1-core job of < 1 min;
+  in a job of your own (Jupyter terminal) it runs directly, and only there `watch` makes sense.
+- The stall, STOP-file, allowed-node and no-overwrite rules are those of the shell scripts; `resume` repeats an early end once,
+  a real failure only with `--retry-failed`.
+- HAMO/LAMO: gate images `grind_v3/gate_images_{hamo,lamo}.txt` (5 each, the direction-test images); their gates have never
+  passed (bug log #4). The cube builder has never run on their size (about 5.5 and 9.3 Gpx; Survey 0.97).
+- `golden_results_table.py` writes the 12 fits per cube with the fit code of `refit_hapke_regions.py` (`fit_cases`, shared).
+- Tests: `tests/test_grind_plan.py` (fake SLURM `tests/fake_slurm.py`, the real `submit_allowed.sh`).
+
 ## Survey v2: frame, version letters, ratio maps, pole check (Dec 2026) -- v2 SUPERSEDED by v3 (above)
 
 **Frame from `7238ebf` on (engine, branch `fix/geometry-grv221108`).** `IAU_VESTA` from
