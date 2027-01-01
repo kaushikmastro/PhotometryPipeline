@@ -3,7 +3,7 @@
 #SBATCH --nodes=1 --ntasks=1
 #SBATCH --comment=shape_grind --no-requeue
 # usage: submit_allowed.sh -J crater_<name> scripts/submit/submit_crater_check.sh [--checkout <dir>] \
-#            <geometry dir> <raw dir> <output gate JSON (new)> <survey | image id ... |  with ids>
+#            <geometry dir> <raw dir> <output gate JSON (new)> <survey | image id ... | @<file with ids>>
 # The crater check (registration gate) on node-local copies of the inputs (Lustre stalls).
 # Exit 0 PASS, 3 FAIL (crater_check.py), 7 a hung /scratch access: STOP, submit nothing; 9 STOP file exists; 6 out of time
 # (shape_common.sh). Gate JSON: --registration-gate for run_geometry.py.

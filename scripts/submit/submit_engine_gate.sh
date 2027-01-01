@@ -91,4 +91,7 @@ fi
 tocopy $L/data/geometry/gate $R/$N.partial && must 60 mv_dir $R/$N.partial $R/$N \
   && echo "copied to $R/$N" || { echo "COPY TO SCRATCH FAILED: $R/$N.partial incomplete"; [ $RC = 0 ] && RC=4; }
 tocopy $O $R/${N}_outputs && echo "outputs copied to $R/${N}_outputs" || { echo "COPY OF THE OUTPUTS FAILED"; [ $RC = 0 ] && RC=4; }
+# only a gate that ended with exit 0 is reused (find_gate in scripts/prefect/grind_plan.py)
+[ $RC = 0 ] && printf '{"phase": "%s", "shape": "%s", "commit": "%s", "checkout": "%s", "job": "%s"}\n' \
+  "$PH" "$SHAPE" "$(git rev-parse --short HEAD)" "$W" "$SLURM_JOB_ID" > $O/gate_ok.json
 exit $RC
