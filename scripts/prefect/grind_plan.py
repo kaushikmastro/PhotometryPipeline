@@ -354,7 +354,6 @@ def submit(state: dict, keys: list[str], done: set[str], log=print) -> None:
         # the jobs must not inherit what belongs to this job (SLURM_*, its node-local TMPDIR)
         env = {k: v for k, v in os.environ.items() if not (k.startswith("SLURM_") and k != "SLURM_CONF") and k not in ("TMPDIR", "GRIND_CONTROL")}
         env |= {"GRIND_CHECKOUT": state["checkout"], "GRIND_CONFIG": state["config"]}
-| {"GRIND_CHECKOUT": state["checkout"], "GRIND_CONFIG": state["config"]}
         last = (run_cmd(cmd, env=env).strip().splitlines() or [""])[-1]
         if not re.fullmatch(r"\d+(;\S+)?", last):
             raise PlanError(f"no job id from sbatch for {key}: {last!r}")

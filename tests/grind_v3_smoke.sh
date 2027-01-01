@@ -3,7 +3,7 @@
 # copy of the checkout with a stub tracer and fake images. usage: grind_v3_smoke.sh <checkout>.
 # Writes only under $TMPDIR, never reads /scratch. Exit 1 if any check fails.
 W=$1; T=${TMPDIR:?}/smoke; mkdir -p $T/data/calibrated_raw_images/survey $T/kern; cd $T
-mkdir c; cp -r $W/scripts $W/src $W/kernels c/; cp $W/.gitignore c/; cd c; git init -q .
+mkdir c; cp -r $W/scripts $W/src $W/kernels c/; cp $W/.gitignore c/; cp -r $W/configs c/; cd c; git init -q .
 cat > scripts/geometry/run_geometry.py <<'PY'
 import argparse, json, os, sys, time
 from pathlib import Path
@@ -21,7 +21,7 @@ for f in map(Path, open(a.image_list).read().split()):
     (out / f"{i}_geometry.parquet").write_text("geom " + i); (out / f"{i}_orientation.json").write_text(json.dumps({"id": i}))
 sys.exit(bad)
 PY
-sed -i "s#^D=/scratch/kaushim07/vesta_data#D=$T/data#; s#^M=.*#M=$T/c#" scripts/submit/grind_v3/grind_v3.sh
+sed -i "s#^DATA_ROOT=.*#DATA_ROOT=$T/data#; s#^PROJECT_ROOT=.*#PROJECT_ROOT=$T/out#" configs/cluster.env; mkdir -p $T/out/logs
 sed -i "s#/scratch/kaushim07/vesta_data/spice_kernels_grv221108#$T/kern#; s#/scratch/kaushim07/vesta_data/spice_kernels'#$T/kern'#" kernels/*.tm
 for k in $(grep -ho "'\$[A-Z]*/[^']*'" kernels/*.tm | tr -d "'" | sed 's#.*/##' | sort -u); do echo $k > $T/kern/$k; done
 git add -A; git -c user.name=t -c user.email=t@t commit -qm t; C=$(git rev-parse --short HEAD)
@@ -30,7 +30,7 @@ mkdir $T/bin; export PATH=$T/bin:$PATH      # stubs: no real job is ever listed 
 printf '#!/bin/bash\n[ "$1" = -s ] && echo c020 || echo smoke\n' > $T/bin/hostname
 printf '#!/bin/bash\ncase "$*" in *%%k*) printf "21 RUNNING shape_grind\\n22 PENDING shape_grind\\n23 RUNNING shape_grind\\n24 PENDING (null)\\n26 PENDING shape_grind\\n";; *) echo c020;; esac\n' > $T/bin/squeue
 printf '#!/bin/bash\necho "$*" >> %s/cancelled\n' $T > $T/bin/scancel; chmod +x $T/bin/*
-unset SLURM_JOB_END_TIME GRIND_NODES; export SLURM_JOB_ID=1 RETRY_SLEEP=0 KILL_WAIT=2 HANG_WAIT=2 STALL_LOG=$T/stalls STOP_FILE=$T/STOP; echo gate > $T/g.json; echo gate > $T/refuse; G="bash scripts/submit/grind_v3/grind_v3.sh"; F=$T/data/geometry/grv221108_icq0512_v3
+unset SLURM_JOB_END_TIME GRIND_NODES GRIND_CONFIG SLURM_CPUS_PER_TASK; export GRIND_CHECKOUT=$T/c GUARD_WAIT=0 SLURM_JOB_ID=1 RETRY_SLEEP=0 KILL_WAIT=2 HANG_WAIT=2 STALL_LOG=$T/stalls STOP_FILE=$T/STOP; echo gate > $T/g.json; echo gate > $T/refuse; G="bash scripts/submit/grind_v3/grind_v3.sh"; F=$T/data/geometry/grv221108_icq0512_v3
 n=0; bad=0
 ck () { n=$((n + 1)); if [ "$2" = "$3" ]; then echo "OK   $1 ($2)"; else bad=$((bad + 1)); echo "FAIL $1: got '$2', want '$3'"; tail -n 4 $(ls -t o[0-9] | head -1); fi; }
 $G --shape icq0512 $T/slice_9.txt $T/refuse $C > o0 2>&1; ck "gate refusal exits 2" $? 2

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -44,6 +45,9 @@ def test_unknown_shape_is_refused(shape):
 
 def test_metakernel_with_another_dsk_is_refused(tmp_path):
     """The 256 file under the 512 name must not be traced as icq0512."""
+    for f in ("scripts/submit/node_guard.sh", "configs/cluster.env"):
+        (tmp_path / f).parent.mkdir(parents=True)
+        (tmp_path / f).write_text((ROOT / f).read_text())
     (tmp_path / "kernels").mkdir()
     (tmp_path / "kernels" / MK["icq0512"]).write_text((ROOT / "kernels" / MK["icq0256"]).read_text())
     r = sh("echo REACHED", "icq0512", tmp_path)
@@ -54,7 +58,7 @@ def test_metakernel_with_another_dsk_is_refused(tmp_path):
                                     "grind_v3/finalize_v3.sh", "grind_v3/cubes_v3.sh"])
 def test_default_shape_is_icq0256(script):
     text = (ROOT / "scripts" / "submit" / script).read_text()
-    assert "SHAPE=icq0256; W=$M" in text and ". $W/scripts/submit/shape_common.sh" in text
+    assert re.search(r"^SHAPE=icq0256; (PHASE=survey; )?W=\$\{GRIND_CHECKOUT:-\}", text, re.M) and ". $W/scripts/submit/shape_common.sh" in text
     assert "dawn_vesta_grv221108_v1.tm" not in text              # the metakernel comes from $SHAPE
 
 
@@ -85,7 +89,12 @@ def test_run_to_gives_up_and_returns_the_status():
     assert sh("run_to 5 false").returncode == 1 and sh("run_to 5 true").returncode == 0
 
 
-EVEN = "c008 c012 c014 c020 c026 c028 c034 c036 c044 c048 c062"
+JOB_SCRIPTS = ["submit_engine_gate.sh", "submit_crater_check.sh", "grind_v3/grind_v3.sh", "grind_v3/finalize_v3.sh",
+               "grind_v3/common_list.sh", "grind_v3/cubes_v3.sh", "grind_v3/results_v3.sh"]
+EVEN = "c008 c012 c014 c020 c028 c034 c036 c044 c048 c062"
+CFG = dict(x.split("=", 1) for x in subprocess.run(
+    ["bash", "-c", f"set -a; . {ROOT}/configs/cluster.env; env"], capture_output=True, text=True, check=True,
+    env={"HOME": "/home/x", "PATH": os.environ["PATH"]}).stdout.splitlines() if "=" in x)
 
 
 @pytest.mark.parametrize("host, running, nodes, ok", [
@@ -103,7 +112,7 @@ def test_guard_node(host, running, nodes, ok):
              "scontrol () { echo c014; echo c020; }\n")
     r = subprocess.run(["bash", "-uc", f"{stubs}. {COMMON}\nguard_node; echo REACHED"], capture_output=True, text=True,
                        timeout=60, env={**os.environ, "SHAPE": "icq0256", "W": str(ROOT), "GRIND_NODES": nodes or "",
-                                        "STOP_FILE": "/dev/null/no_stop"})
+                                        "STOP_FILE": "/dev/null/no_stop", "GUARD_WAIT": "0"})
     assert ("REACHED" in r.stdout) is ok and r.returncode == (0 if ok else 8), r.stdout + r.stderr
 
 
@@ -125,6 +134,8 @@ def test_allowed_nodes_are_the_even_nodes_of_the_probe():
     ("1|a|RUNNING|c020|(null)\n2|b|RUNNING|c014|(null)", "-w c014", True),    # joins a node already in use
     ("1|a|RUNNING|c020|(null)\n2|b|RUNNING|c014|(null)", "-w c048", False),
     ("1|a|RUNNING|c020|(null)\n2|b|PENDING||(null)", "", False),              # b may start elsewhere
+    ("1|a|RUNNING|c020|(null)\n2|b|PENDING||(null)", "-w c020", True),         # adds no node, whatever b takes
+    ("1|a|RUNNING|c020|(null)\n2|b|RUNNING|c014|(null)\n3|c|PENDING||(null)", "-w c014", False),   # already over the limit
     ("1|a|PENDING||(null)\n2|b|PENDING||afterok:1", "", True),                # b follows a
     ("1|a|RUNNING|c020|(null)\n2|b|RUNNING|c014|(null)", "-d afterok:1", True),
     ("", "-w c019", False), ("", "-w c010", False), ("", "-x c020", False), ("", "-xc020", False),
@@ -142,28 +153,27 @@ def test_submit_allowed_checks_the_queue_and_excludes_all_other_nodes(tmp_path, 
                             "STOP_FILE": "/dev/null/no_stop"})
     assert r.returncode == (0 if ok else 1), r.stdout + r.stderr
     sent = [ln for ln in r.stdout.splitlines() if ln.startswith("SBATCH")]
-    want = " ".join(["SBATCH --exclude=c007,c010,c019", *args.split(), "-J x j.sh -d k"])
+    want = " ".join(["SBATCH --exclude=c007,c010,c019 -p main --qos=standard", f"--output={CFG['LOG_ROOT']}/%x_%j.out", *args.split(), "-J x j.sh -d k"])
     assert sent == ([want] if ok else [])
 
 
-@pytest.mark.parametrize("script", ["submit_engine_gate.sh", "submit_crater_check.sh", "grind_v3/grind_v3.sh",
-                                    "grind_v3/finalize_v3.sh", "grind_v3/cubes_v3.sh"])
+@pytest.mark.parametrize("script", JOB_SCRIPTS)
 def test_job_scripts_check_the_node_before_touching_scratch(script):
     code = [ln for ln in (ROOT / "scripts" / "submit" / script).read_text().splitlines()
             if ln.strip() and not ln.lstrip().startswith("#")]
     guard = code.index("guard_node")
-    assert not any("/scratch" in ln or "mkdir" in ln or "$D" in ln for ln in code[:guard])
+    assert not any("/scratch" in ln or "mkdir" in ln or "_ROOT" in ln for ln in code[:guard])
 
 
 # ---- /scratch accesses that time out (rule in shape_common.sh) ------------------------------------
-# Every time limit becomes 3 s (2-3 s: bash counts whole seconds; 1 s failed on a busy node), the 2 h wait 1 s and the hold ends at once unless a test sets HOLD_END; squeue/scancel are stubs, so a test can never cancel a real job.
+# Every time limit becomes 3 s (2-3 s: bash counts whole seconds; 1 s failed on a busy node), the 4 h wait 1 s and the hold ends at once unless a test sets HOLD_END; squeue/scancel are stubs, so a test can never cancel a real job.
 FAST = 'eval "real_$(declare -f run_to)"; run_to () { shift; real_run_to 3 "$@"; }\n'
 UNKILLABLE = 'kill () { [ "$1" = -9 ] || builtin kill "$@"; }\n'      # kill -9 has no effect
 QUEUE = ("7 RUNNING shape_grind\n8 PENDING shape_grind\n9 RUNNING (null)\n10 PENDING other\n"
          "11 RUNNING shape_grind\n12 PENDING shape_grind\n")
 CANCELLED = "--state=PENDING 8 12"                                    # never 11: it is running
 SUBMIT_FILES = [ROOT / "scripts/submit" / f for f in ("shape_common.sh", "node_guard.sh", "submit_allowed.sh", "submit_engine_gate.sh",
-                "submit_crater_check.sh")] + [f for x in ("*.sh", "*.py") for f in (ROOT / "scripts/submit/grind_v3").glob(x)]
+                "submit_crater_check.sh", "grind_control.sh")] + [f for x in ("*.sh", "*.py") for f in (ROOT / "scripts/submit/grind_v3").glob(x)]
 
 
 def hang(tmp_path: Path, body: str, job: str = "7", killable: bool = False,
@@ -328,40 +338,37 @@ def test_a_process_that_dies_within_the_wait_is_a_stall(tmp_path):
     assert r.returncode == 0 and "NEXT rc=0" in r.stdout and len(calls) == 1, r.stdout
 
 
-def test_the_waits_are_60_s_and_2_h():
+def test_the_waits_are_60_s_and_4_h():
     r = sh('echo "$KILL_WAIT $HANG_WAIT $END_MARGIN $HOLD_END $STOP_FILE"', KILL_WAIT="", HANG_WAIT="", HOLD_END="", STOP_FILE="")
-    assert r.stdout.split() == ["60", "7200", "600", "120", "/home/kaushim07/photometry_mcmc_env/logs/STOP_shape_grind"]
+    assert r.stdout.split() == ["60", "14400", "600", "120", "/home/kaushim07/photometry_mcmc_env/logs/STOP_shape_grind"]
 
 
-@pytest.mark.parametrize("left, rc", [(7850, 6), (7990, 0)])
-def test_an_access_needs_time_for_its_limit_the_kill_the_2_h_wait_and_the_stop(left, rc):
-    """The real waits: 60 + 60 + 7200 + 600 = 7920 s for an access with a 60 s limit (70 s margin for a slow start)."""
-    r = sh("must 60 true; echo NEXT", KILL_WAIT="60", HANG_WAIT="7200", SLURM_JOB_END_TIME=str(int(time.time()) + left))
+@pytest.mark.parametrize("left, rc", [(15050, 6), (15190, 0)])
+def test_an_access_needs_time_for_its_limit_the_kill_the_4_h_wait_and_the_stop(left, rc):
+    """The real waits: 60 + 60 + 14400 + 600 = 15120 s for an access with a 60 s limit (70 s margin for a slow start)."""
+    r = sh("must 60 true; echo NEXT", KILL_WAIT="60", HANG_WAIT="14400", SLURM_JOB_END_TIME=str(int(time.time()) + left))
     assert r.returncode == rc and ("NEXT" in r.stdout) is (rc == 0), r.stdout + r.stderr
 
 
 # seconds of worst-case work before the last access, and the limit of that access
-WORK = {"submit_engine_gate.sh": (2 * 10800 + 3 * 1800, 300), "submit_crater_check.sh": (3600, 1800),
-        "grind_v3/grind_v3.sh": (13698 * 2.09, 10800 + 3600),     # slowest slice of Dec 27 x icq1024/icq0256, then a batch
-        "grind_v3/finalize_v3.sh": (3000, 300), "grind_v3/cubes_v3.sh": (3600 + 3 * 3600, 3600)}
+WORK = {"submit_engine_gate.sh": ("GATE", 2 * 10800 + 3 * 1800, 300), "submit_crater_check.sh": ("CRATER", 3600, 1800),
+        "grind_v3/grind_v3.sh": ("SLICE", 13698 * 2.09, 10800 + 3600),      # slowest slice of Dec 27 x icq1024/icq0256, then a batch
+        "grind_v3/finalize_v3.sh": ("FINALIZE", 9000, 300), "grind_v3/common_list.sh": ("COMMON", 300, 300),
+        "grind_v3/cubes_v3.sh": ("CUBES", 3600 + 3 * 3600, 3600), "grind_v3/results_v3.sh": ("RESULTS", 1200, 7200)}
 
 
 @pytest.mark.parametrize("script", WORK)
-def test_the_job_times_fit_with_the_2_h_wait(script):
-    """Worst-case work, one full 2 h wait on the way, then a last access that needs its limit, the kill, 2 h and 600 s."""
-    import re
-
+def test_the_job_times_fit_with_the_4_h_wait(script):
+    """Worst-case work, one full 4 h wait on the way, then a last access that needs its limit, the kill, 4 h and 600 s."""
     text = (ROOT / "scripts/submit" / script).read_text()
-    h = int(re.search(r"--time=(\d+):00:00", text)[1]) * 3600
-    work, last = WORK[script]
-    assert h >= work + 7200 + last + 60 + 7200 + 600
-    limits = [int(x) for x in re.findall(r"once (\d+) python", text)]
+    step, work, last = WORK[script]
+    hang = int(CFG["HANG_WAIT"])
+    assert hang == 14400 and int(CFG[f"TIME_{step}"].split(":")[0]) * 3600 >= work + hang + last + 60 + hang + 600
+    limits = [int(x) for x in re.findall(r"(?:once |LIM=)(\d+)", text)]
     assert not limits or max(limits) <= max(work, last)
 
 
 def test_a_grind_batch_starts_only_if_it_can_finish():
-    import re
-
     text = (ROOT / "scripts/submit/grind_v3/grind_v3.sh").read_text()
     trace, copy = (int(re.search(rf"{k}=(\d+)", text)[1]) for k in ("TRACE_S", "COPY_S"))
     assert (trace, copy) == (10800, 3600) and trace > 5170 * 1.5  # slowest icq0256 batch, Dec 27
@@ -369,7 +376,7 @@ def test_a_grind_batch_starts_only_if_it_can_finish():
     assert loop.index("check_stop") < loop.index("time_left $((TRACE_S + COPY_S)) ||") < loop.index("stage $RAWS")
 
 
-# ---- the process survives the kill: wait 2 h, then hold the job ------------------------------------
+# ---- the process survives the kill: wait 4 h, then hold the job ------------------------------------
 def test_a_slow_stall_is_waited_for_and_then_retried(tmp_path):
     """kill -9 has no effect, the process ends by itself after 9 s, within HANG_WAIT: a stall, not a hang."""
     (tmp_path / "STALL1").write_text("content")
@@ -435,8 +442,7 @@ def test_the_stop_file_is_seen_after_a_stall_instead_of_a_retry(tmp_path):
     assert r.returncode == 9 and "NEXT" not in r.stdout and len(calls) == 1 and stalls(tmp_path) == ["slow", "first"], r.stdout
 
 
-@pytest.mark.parametrize("script", ["submit_engine_gate.sh", "submit_crater_check.sh", "grind_v3/grind_v3.sh",
-                                    "grind_v3/finalize_v3.sh", "grind_v3/cubes_v3.sh"])
+@pytest.mark.parametrize("script", JOB_SCRIPTS)
 def test_no_job_starts_while_the_stop_file_exists(tmp_path, script):
     """The whole job script, with real arguments; hostname and squeue would allow the node."""
     (tmp_path / "STOP").write_text("why\n")
@@ -465,8 +471,6 @@ def test_nothing_is_submitted_while_the_stop_file_exists(tmp_path):
 
 def test_no_script_removes_the_stop_file():
     """Only the user does. It is written in one place, by appending."""
-    import re
-
     lines = [ln for f in SUBMIT_FILES for ln in f.read_text().splitlines()
              if re.search(r"STOP_FILE|STOP_shape_grind", ln) and not ln.lstrip().startswith("#")]
     assert not [ln for ln in lines if re.search(r"\b(rm|mv|unlink)\b|[^>]> ?\"?\$\{?STOP_FILE", ln)]
@@ -538,10 +542,6 @@ def test_ordinary_copy_errors_are_still_retried(tmp_path):
     assert "rc=1" in r.stdout and r.stdout.count("stage retry") == 4
 
 
-JOB_SCRIPTS = ["submit_engine_gate.sh", "submit_crater_check.sh", "grind_v3/grind_v3.sh",
-               "grind_v3/finalize_v3.sh", "grind_v3/cubes_v3.sh"]
-
-
 @pytest.mark.parametrize("script", JOB_SCRIPTS)
 def test_job_scripts_have_the_comment_that_lets_exit_7_cancel_them_and_no_requeue(script):
     assert "\n#SBATCH --comment=shape_grind --no-requeue\n" in (ROOT / "scripts" / "submit" / script).read_text()
@@ -551,14 +551,12 @@ def test_job_scripts_have_the_comment_that_lets_exit_7_cancel_them_and_no_requeu
 def test_job_scripts_touch_scratch_only_through_the_guarded_helpers(script):
     """No bare file command or [ -e ] on a path variable that points to /scratch, no `timeout`
     (it waits for a process that cannot be killed)."""
-    import re
-
     text = (ROOT / "scripts" / "submit" / script).read_text()
-    scratch = r'"?\$\{?(D|R|V|F|LG|C|RAWS|G|RAW|OUT|ref|p|f)\b'
+    scratch = r'"?\$\{?([A-Z]+_ROOT|R|V|F|LG|C|RAWS|G|RAW|OUT|ref|p|f)\b'
     if script == "submit_engine_gate.sh":
-        scratch = r'"?\$\{?(D|R|ref|p)\b'                         # RAW, G, O are node-local / home there
+        scratch = r'"?\$\{?(DATA_ROOT|GEOMETRY_ROOT|R|RAWS|ref|p)\b'                         # RAW, G, O are node-local / home there
     elif script == "grind_v3/grind_v3.sh":
-        scratch = r'"?\$\{?(D|V|F|LG|RAWS)\b'
+        scratch = r'"?\$\{?([A-Z]+_ROOT|V|F|LG|RAWS)\b'
     for ln in text.splitlines():
         if ln.lstrip().startswith("#"):
             continue
@@ -578,7 +576,7 @@ def test_every_wait_in_the_job_scripts_ends_in_exit_7(script):
         assert len(bare) == 1 and bare[0].startswith("trace () { exec python -u")
         assert [ln for ln in code if "once $TRACE_S trace $lst" in ln]
     elif script == "grind_v3/cubes_v3.sh":                        # reads node-local copies only
-        stage = next(i for i, ln in enumerate(code) if "stage $V/survey/${id}_geometry.parquet $L/stage || exit 4" in ln)
+        stage = next(i for i, ln in enumerate(code) if "stage $V/$PHASE/${id}_geometry.parquet $L/stage || exit 4" in ln)
         build = next(i for i, ln in enumerate(code) if "build_golden_from_geometry.py" in ln)
         assert not bare and stage < build and "--stage-dir $L/stage" in "".join(code[stage:])
     else:
@@ -595,8 +593,6 @@ def test_run_to_is_used_only_where_a_timeout_may_be_survived():
 
 def test_put_and_stage_have_no_unlimited_file_access():
     """cp, mv, rm, mkdir and [ -e ] only behind must() (local temporary files excepted)."""
-    import re
-
     text = COMMON.read_text()
     body = text[text.index("\nput () {"):text.index("\n# preflight")]
     lines = [ln for ln in body.splitlines() if not ln.startswith(("#", "_same_size"))]

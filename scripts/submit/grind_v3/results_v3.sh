@@ -15,4 +15,4 @@ export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 L=${TMPDIR:-/tmp}/results_$SLURM_JOB_ID; mkdir -p $L; c=()
 for X in 50 60 70 80; do n=${PHASE}_binned_${SHAPE}_i${X}_e${X}_grv221108_v3_nocut.parquet
   stage $GOLDEN_ROOT/$n $L && sha $GOLDEN_ROOT/$n && [ "$SHA" = "$(sha256sum $L/$n | cut -c1-64)" ] || { echo "cannot stage $n"; exit 1; }; c+=($L/$n); done
-once 14400 python -u scripts/analysis/golden_results_table.py --cubes "${c[@]}" --output "$1" --workers ${SLURM_CPUS_PER_TASK:-8}
+once 7200 python -u scripts/analysis/golden_results_table.py --cubes "${c[@]}" --output "$1" --workers ${SLURM_CPUS_PER_TASK:-8}
