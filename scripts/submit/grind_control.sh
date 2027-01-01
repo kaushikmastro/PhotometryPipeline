@@ -10,7 +10,7 @@
 # No Python on the login node: there it submits itself as a short job with one core, waits for it and
 # prints its log. Inside a job it runs directly. The jobs of the grind need neither this nor Prefect.
 set -u
-W=${GRIND_CHECKOUT:-}; [ -n "$W" ] && [ -n "${SLURM_JOB_ID:-}" ] || W=$(cd "$(dirname "$0")/../.." && pwd)
+[ "${GRIND_CONTROL:-}" = 1 ] && [ -n "${SLURM_JOB_ID:-}" ] && W=$GRIND_CHECKOUT || W=$(cd "$(dirname "$0")/../.." && pwd)
 . $W/scripts/submit/node_guard.sh
 ACT=${1:-}; case $ACT in start|status|resume|watch) ;; *) sed -n '4,11p' $W/scripts/submit/grind_control.sh; exit 1;; esac
 if [ $ACT = status ]; then

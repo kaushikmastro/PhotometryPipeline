@@ -84,6 +84,11 @@ def product_dir(cfg: dict, phase: str, shape: str) -> Path:
     return Path(cfg["GEOMETRY_ROOT"]) / (f"grv221108_{shape}_v3" + ("" if phase == "survey" else f"_{phase}"))
 
 
+def finalize_dir(cfg: dict, phase: str, shape: str) -> Path:
+    """Same rule as O in finalize_v3.sh."""
+    return Path(cfg["OUTPUT_ROOT"]) / "grind_v3" / (f"finalize_{shape}" + ("" if phase == "survey" else f"_{phase}"))
+
+
 def split_slices(ids: list[str], per_slice: int) -> list[list[str]]:
     """Every n-th image, so each slice covers the whole phase (the rule of the Survey slices)."""
     n = math.ceil(len(ids) / per_slice)
@@ -106,8 +111,11 @@ def find_gate(cfg: dict, phase: str, shape: str, commit: str, checkout: Path) ->
         except (OSError, ValueError):
             continue
         prov = gate.get("provenance", {})
+        want_ids = set(read_ids(checkout / V3 / GATE_IMAGES[phase]))
+        ids = {x.get("image_id") for x in gate.get("images", [])}
         if ({k: mark.get(k) for k in want} == want and gate.get("verdict") == "PASS" and gate.get("licenses_grind") is True
-                and prov.get("phase") == phase and prov.get("code_commit") == commit):
+                and prov.get("phase") == phase and prov.get("code_commit") == commit and ids and ids <= want_ids
+                and (phase == "survey" or ids == want_ids)):
             return ok.parent / gate_json(phase)
     return None
 
@@ -139,10 +147,10 @@ def build_plan(cfg: dict, *, phase: str, shape: str, nodes: int, run_id: str, co
         heads = ["gate"]
     keys = [f"s{k:02d}" for k in range(len(slices))]
     for k, key in enumerate(keys):
-        add(key, f"{V3}/grind_v3.sh", [*sel, run / "slices" / f"slice_{k}.txt", gate, commit],
+        add(key, f"{V3}/grind_v3.sh", [*sel, "--run", run_id, run / "slices" / f"slice_{k}.txt", gate, commit],
             [keys[k - nodes]] if k >= nodes else heads, mem=mem, cpus=cores)
     add("finalize", f"{V3}/finalize_v3.sh", [*sel, commit], keys[-nodes:])
-    fin = out / "grind_v3" / (f"finalize_{shape}" + ("" if phase == "survey" else f"_{phase}"))
+    fin = finalize_dir(cfg, phase, shape)
     add("crater", f"{SUBMIT}/submit_crater_check.sh",
         [v / phase, Path(cfg["DATA_ROOT"]) / "calibrated_raw_images" / phase, run / "crater40.json", f"@{fin / CRATER_LIST}"],
         ["finalize"])
@@ -382,12 +390,11 @@ def start(cfg: dict, *, phase: str, shape: str, nodes: int | None = None, mem: s
         other = [q for q in my_queue() if q["comment"] == "shape_grind"]
         if other:
             raise PlanError(f"{len(other)} job(s) of another grind are in the queue, e.g. {other[0]['name']} ({other[0]['id']})")
-        v = product_dir(cfg, phase, shape)
-        if v.exists():
-            raise PlanError(f"{v} exists: a product is never mixed or overwritten. An interrupted run goes on with resume")
-        cubes = list(Path(cfg["GOLDEN_ROOT"]).glob(f"{phase}_binned_{shape}_i*_grv221108_v3_nocut.parquet"))
-        if cubes:
-            raise PlanError(f"cubes exist already: {cubes[0]}")
+        # nothing here looks at the data file system (an access could hang, without the rules of shape_common.sh): the
+        # first slice refuses a product or cubes that exist already (grind_v3.sh --run)
+        fin = finalize_dir(cfg, phase, shape)
+        if fin.exists():
+            raise PlanError(f"{fin} exists: {phase} {shape} is a finished product, never mixed or overwritten")
         free = free_nodes(cfg)
         if free < 1:
             raise PlanError("my other jobs use or wait for all the nodes I may use")
@@ -493,8 +500,11 @@ def resume(cfg: dict, run_id: str | None = None, *, retry_failed: bool = False, 
         if others:
             raise PlanError(f"jobs of another grind are in the queue, e.g. {others[0]['name']} ({others[0]['id']})")
         busy = sum(r["status"] == "live" and not any(st[a]["status"] == "live" for a in steps[k]["after"]) for k, r in st.items())
-        if len(heads) + busy > free_nodes(cfg, own):
-            raise PlanError(f"{len(heads)} job(s) could start at once besides {busy} of this run, more than the node limit allows now; try later")
+        # chains that are not finished: so many jobs of this run can be able to start at once, now or later
+        open_chains = len({i % state["nodes"] for i, k in enumerate(x for x in st if re.fullmatch(r"s\d+", x)) if st[k]["status"] != "done"})
+        need, free = max(len(heads) + busy, open_chains), free_nodes(cfg, own)
+        if need > free:
+            raise PlanError(f"the run needs {need} node(s), my other jobs leave {free}; try later")
         if "gate" in redo:             # a gate never overwrites an earlier one
             old, new = Path(state["gate"]).parent.name, None
             new = re.sub(r"_r\d+$", "", old) + f"_r{steps['gate']['attempt'] + 1}"

@@ -25,5 +25,5 @@ step=; for a in "$@"; do case "${a##*/}" in submit_engine_gate.sh) step=GATE;; g
   submit_crater_check.sh) step=CRATER;; common_list.sh) step=COMMON;; cubes_v3.sh) step=CUBES;; results_v3.sh) step=RESULTS;; grind_control.sh) step=CONTROL;; *) continue;; esac; break; done
 res=(-p "$PARTITION" --qos="$QOS" --output="$LOG_ROOT/%x_%j.out")
 [ -z "$step" ] || { m=MEM_$step; c=CPUS_$step; t=TIME_$step; res+=(--mem="${!m}" -c "${!c}" -t "${!t}"); }
-export GRIND_CHECKOUT=${GRIND_CHECKOUT:-$GRIND_CHECKOUT_DIR}        # the job script runs from a spool copy and finds its checkout by this
+export GRIND_CHECKOUT=$GRIND_CHECKOUT_DIR        # always this checkout, not one inherited from another job; the job script runs from a spool copy and finds it by this
 exec sbatch --exclude="$ex" "${res[@]}" "$@"

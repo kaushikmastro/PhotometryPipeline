@@ -3,10 +3,13 @@
 #SBATCH --nodes=1 --ntasks=1
 #SBATCH --comment=shape_grind --no-requeue
 # usage: submit_allowed.sh -J <shape>_s<k>p<p> scripts/submit/grind_v3/grind_v3.sh [--shape icq0256|icq0512|icq1024] \
-#            [--checkout <dir>] [--part <p>/<n>] <slice file (one image id per line)> <gate.json> <commit>
+#            [--phase survey|hamo|lamo] [--checkout <dir>] [--run <run id>] [--part <p>/<n>] <slice file (one image id per line)> <gate.json> <commit>
 # Full Survey grind into $F with one DSK of the grv221108 set (default icq0256), licensed by that
 # DSK's engine gate. --checkout: worktree to run from, clean and at <commit> (default: the main
 # checkout; the gate must come from the same directory: kernel paths are in the fingerprint).
+# --run: the product belongs to one run. The first slice creates $V with the file run_id in it (renamed into place, so
+# two slices cannot both do it); a product of another run, or without run_id, is refused (exit 1), and so is a new product
+# whose cubes exist already.
 # --part p/n: only every n-th image of the slice, starting at the p-th (p = 1..n).
 # Resumable: an image counts as done when its parquet and orientation sidecar are both in $F
 # (copied to <name>.tmp.<job>, sha256-checked, then renamed), so a rerun of the same slice traces
@@ -25,8 +28,8 @@
 # unreadable: STOP file written, pending jobs of this grind cancelled; resubmit nothing; 9 ended cleanly
 # because the STOP file exists (after the user removed it: submit the same slice again); 8 node not allowed (nothing was read).
 set -u
-SHAPE=icq0256; PHASE=survey; W=${GRIND_CHECKOUT:-}; PART=1/1
-while [[ "${1:-}" == --* ]]; do case "$1" in --shape) SHAPE=$2;; --phase) PHASE=$2;; --checkout) W=$2;; --part) PART=$2;; *) echo "unknown option $1"; exit 1;; esac; shift 2; done
+SHAPE=icq0256; PHASE=survey; W=${GRIND_CHECKOUT:-}; PART=1/1; RUN=
+while [[ "${1:-}" == --* ]]; do case "$1" in --shape) SHAPE=$2;; --phase) PHASE=$2;; --checkout) W=$2;; --part) PART=$2;; --run) RUN=$2;; *) echo "unknown option $1"; exit 1;; esac; shift 2; done
 [[ $PART =~ ^[1-9]/[1-9]$ && ${PART%/*} -le ${PART#*/} ]] || { echo "bad --part $PART"; exit 1; }
 [ -n "$W" ] || { echo "no checkout: submit with submit_allowed.sh or give --checkout <dir>"; exit 1; }
 . $W/scripts/submit/shape_common.sh
@@ -41,6 +44,13 @@ hostname; git rev-parse HEAD; echo "shape $SHAPE, $MK"
 [ -z "$(git status --porcelain -- src scripts kernels)" ] || { echo "dirty tree"; exit 1; }
 F=$V/$PHASE; LG=$V/logs; N=${SLURM_CPUS_PER_TASK:-8}        # one worker per core
 must 60 test -e $V/finalize && { echo "$V is finalized: a finished product is never added to"; exit 1; }
+if [ -n "$RUN" ]; then
+  new=$V.new.$SLURM_JOB_ID; line_to () { echo "$1" > "$2"; }; named () { grep -qxF "$1" "$2"; }
+  if ! must 60 test -e $V; then
+    for X in 50 60 70 80; do c=$GOLDEN_ROOT/${PHASE}_binned_${SHAPE}_i${X}_e${X}_grv221108_v3_nocut.parquet
+      must 60 test -e $c && { echo "$c exists (no overwrite): no new product"; exit 1; }; done
+    must 60 mkdir -p $new && must 60 line_to "$RUN" $new/run_id && { must 60 mv -T $new $V || must 60 rm -rf $new; }; fi
+  must 60 named "$RUN" $V/run_id || { echo "$V does not belong to run $RUN: a product is never mixed"; exit 1; }; fi
 must 60 mkdir -p $F $LG/batch_logs || { echo "cannot create $F"; exit 1; }
 S=$(basename $SL .txt); [ $PART = 1/1 ] || S=${S}_part${PART/\//of}
 J=$SLURM_JOB_ID; L=${TMPDIR:-/tmp}/grind_v3_$J; RAW=$L/data/calibrated_raw_images/$PHASE
