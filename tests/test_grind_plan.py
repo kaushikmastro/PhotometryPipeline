@@ -310,7 +310,7 @@ def test_every_slice_names_its_run_and_start_reads_nothing_on_the_data_file_syst
         assert (s["args"][s["args"].index("--run") + 1:][:1] == [st["run_id"]] if s["key"][1:].isdigit() else "--run" not in s["args"])
 
 
-.mark.parametrize("in_job", [False, True])
+@pytest.mark.parametrize("in_job", [False, True])
 def test_a_checkout_inherited_from_another_job_is_not_used(c, in_job):
     other = c.tmp / "other"
     other.mkdir()
