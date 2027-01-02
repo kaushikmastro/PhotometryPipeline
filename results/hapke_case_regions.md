@@ -10,7 +10,8 @@ The CSV also has slopes, bias, BIC, the full CV budget and provenance
 
 Geometry = the product the golden cube was built from (from the cube file name):
 `v3_grv221108` is the current Survey geometry; `v2` is superseded (misregistered
-by ~12 km, see CLAUDE.md "Survey v3") and kept for comparison only.
+by ~12 km, see CLAUDE.md "Survey v3") and kept for comparison only. Shape = the DSK it
+was traced with (also from the cube name): icq0256 is the production mesh.
 
 Cases (by the fitted parameters): case1 fits w, g, θ̄ with B0, h fixed; case2 also
 fits h; case3 fits all five (w, g, θ̄, B0, h), i.e. Li et al. (2013) disk-resolved Case 3
@@ -21,9 +22,9 @@ error is then not defined (blank or NaN). The bounds applied are
 `HapkeModel.parameter_bounds()` (as of 2026-12-29: w 0-1, g -1-1, θ̄ 0-60°,
 B0 0-2, h 0.001-1); the notebooks' `bounds_case*` only draw the 100 start points
 of `run_multistart`, and starts outside the model bounds are clipped into them.
-Rows with a parameter at a limit: 2: v3_grv221108 i<50, e<50 case3 floor (B0); v3_grv221108 i<50, e<50 case3 uniform (B0).
+Rows with a parameter at a limit: 2: v3_grv221108 icq0256 i<50, e<50 case3 floor (B0); v3_grv221108 icq0256 i<50, e<50 case3 uniform (B0).
 
-## Geometry v3_grv221108: current
+## Geometry v3_grv221108, shape icq0256: current
 
 ### Fit parameters
 
@@ -131,7 +132,7 @@ Rows with a parameter at a limit: 2: v3_grv221108 i<50, e<50 case3 floor (B0); v
 | hapke_region_80.ipynb | i<80, e<80 | nocut | case3 | statistical |  |  | 5.9925 |  |  |  |  |  |  |  |  |
 | hapke_region_80.ipynb | i<80, e<80 | nocut | case3 | uniform |  |  | 5.7883 |  |  |  |  |  |  |  |  |
 
-## Geometry v2: superseded, do not use
+## Geometry v2, shape gaskell_dsk256_110825: superseded, do not use
 
 ### Fit parameters
 
@@ -271,7 +272,7 @@ Rows with a parameter at a limit: 2: v3_grv221108 i<50, e<50 case3 floor (B0); v
 | hapke_region_80.ipynb | i<80, e<80 | nocut | case3 | statistical |  |  | 11.3475 |  |  |  |  |  |  |  |  |
 | hapke_region_80.ipynb | i<80, e<80 | nocut | case3 | uniform |  |  | 10.9626 |  |  |  |  |  |  |  |  |
 
-## v2 vs v3_grv221108, floor weighting
+## v2 vs v3_grv221108 (icq0256), floor weighting
 
 Rows of the same region, case and dark cut under both geometries. The v2 rows
 come from earlier runs of the same notebook files (`notebook_commit`,

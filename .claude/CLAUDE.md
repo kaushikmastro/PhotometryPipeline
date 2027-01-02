@@ -382,7 +382,7 @@ The `iof > 0.01` pre-filter (Config A of `scripts/utils/run_prelim_physfilter.py
 
 Without the shadow filter (full data): fRMS=24.975%, theta_bar=3.592°, w=0.3806 (from `prelim_physfilter_25799987.out`, Config B, 949 bins).
 
-**Results log:** fit results harvested from executed notebooks live in `results/hapke_case_regions.csv` (column `geometry`: **`v3_grv221108` = current, `v2` = superseded**, see "Survey v3" and "Fits on v3") (one row per notebook × case × weighting × dark_cut × geometry; `.md` beside it is regenerated, don't edit), values copied verbatim from saved outputs, blank = not printed.
+**Results log:** fit results harvested from executed notebooks live in `results/hapke_case_regions.csv` (column `geometry`: **`v3_grv221108` = current, `v2` = superseded**, see "Survey v3" and "Fits on v3") (column `shape` = the DSK, icq0256 / icq0512 / icq1024 or gaskell_dsk256_110825 for v2: filter on it, three meshes share the label `v3_grv221108`) (one row per notebook × case × weighting × dark_cut × geometry × shape; `.md` beside it is regenerated, don't edit), values copied verbatim from saved outputs, blank = not printed.
 Append a new run (read-only on the notebook, on a compute node): `python scripts/analysis/extract_notebook_results.py --notebooks <nb.ipynb ...> --dark-cut <label> --cube-must-contain <cube-name-part, e.g. _nocut> --output results/hapke_case_regions.csv` (existing keys are skipped; `--replace` overwrites; notebooks whose printed cube doesn't match are refused, so a stale run can't be logged under the wrong dark_cut).
 
 ## Data Sources
@@ -1087,6 +1087,29 @@ Case 1, floor weighting (statistical weighting: results file):
   check itself. Its findings on the text and script checks are fixed: `fit_shape_resolution.py` now refuses a
   cube whose geometry directory is not its label's DSK and a control with a missing notebook value (added
   after the run; the review checked the run's inputs directly).
+
+## Orchestrated grind (Jan 2027, branch `feat/orchestrated-grind`)
+
+`scripts/submit/grind_control.sh start --phase <survey|hamo|lamo> --shape <256|512|1024> [--nodes --mem --cores] [--dry-run]`
+submits a whole grind: gate (reused if valid) -> slices -> finalize -> crater check -> common image list (Survey, not
+icq0256) -> cubes -> results table; then `status`, `resume`, `watch`. Full description:
+`scripts/submit/grind_v3/README.md`.
+
+- **Cluster settings only in `configs/cluster.env`** (partition, allowed nodes, `MAX_NODES=2`, even nodes only, memory / cores /
+  time per step, paths). Never put a path or node name into the grind scripts or the planner
+  (`test_no_path_or_node_name_outside_the_config`). Exception: kernel paths in `kernels/*.tm` (part of the fingerprint).
+- Order and node limit are SLURM dependencies, so a run survives the end of Prefect or a session. Plan, submission and resume
+  rules: `scripts/prefect/grind_plan.py` (standard library only); `prefect_grind_phase_flow.py` wraps it as the flow
+  `orchestrated-grind` (the old `grind-phase` flow is unchanged).
+- **Where Prefect runs: never on the login node.** `grind_control.sh` called there submits itself as a short 1-core job (usually about 1 min; Prefect's server may need up to 4);
+  in a job of your own (Jupyter terminal) it runs directly, and only there `watch` makes sense.
+- The stall, STOP-file, allowed-node and no-overwrite rules are those of the shell scripts; `resume` repeats an early end once,
+  a real failure only with `--retry-failed`. A product belongs to one run (`<product>/run_id`, checked by every slice); a
+  Survey 512 or 1024 run gets its cubes only once the other shapes are finished (warning at start).
+- HAMO/LAMO: gate images `grind_v3/gate_images_{hamo,lamo}.txt` (5 each, the direction-test images); their gates have never
+  passed (bug log #4). The cube builder has never run on their size (about 5.5 and 9.3 Gpx; Survey 0.97).
+- `golden_results_table.py` writes the 12 fits per cube with the fit code of `refit_hapke_regions.py` (`fit_cases`, shared).
+- Tests: `tests/test_grind_plan.py` (fake SLURM `tests/fake_slurm.py`, the real `submit_allowed.sh`).
 
 ## Survey v2: frame, version letters, ratio maps, pole check (Dec 2026) -- v2 SUPERSEDED by v3 (above)
 

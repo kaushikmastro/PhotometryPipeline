@@ -116,7 +116,8 @@ def control_differences(rows: list[dict], notebook_csv: Path, region: int) -> li
              "geometry_part_pct": "budget_geometry_explained_pct"}
     with open(notebook_csv, newline="") as fh:
         nb = {r["weighting"]: r for r in csv.DictReader(fh)
-              if r["geometry"] == "v3_grv221108" and r["case"] == "case1" and r["dark_cut"] == "nocut"
+              if r["geometry"] == "v3_grv221108" and r["shape"] == "icq0256"
+              and r["case"] == "case1" and r["dark_cut"] == "nocut"
               and r["notebook"].endswith(f"hapke_region_{region}.ipynb")}
     for r in rows:
         for mine, theirs in names.items():

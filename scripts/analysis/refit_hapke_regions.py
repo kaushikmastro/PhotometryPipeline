@@ -191,38 +191,15 @@ def _git_commit() -> str:
     return c + ("+dirty-src" if git("status", "--porcelain", "--", "src") else "")
 
 
-def cmd_fit(a) -> int:
-    host = socket.gethostname()
-    if host.startswith("login"):
-        print(f"refusing to run on the login node ({host})", file=sys.stderr)
-        return 2
-    cube = Path(a.cube).resolve()
-    nb_rows = {}
-    with open(a.notebook_csv, newline="") as f:
-        for r in csv.DictReader(f):
-            if (r["geometry"] == "v3_grv221108" and r["dark_cut"] == "nocut"
-                    and r["notebook"].endswith(f"hapke_region_{a.region}.ipynb")):
-                nb_rows[(r["case"], r["weighting"])] = r
-    if len(nb_rows) != 12:
-        print(f"expected 12 notebook rows for region {a.region}, found {len(nb_rows)}",
-              file=sys.stderr)
-        return 1
-    cubes = {Path(r["cube_path"]).name for r in nb_rows.values()}
-    if cubes != {cube.name}:
-        print(f"notebook rows are on {cubes}, not {cube.name}", file=sys.stderr)
-        return 1
-    common = {"cube": cube.name,
-              "cube_sha256": hashlib.sha256(cube.read_bytes()).hexdigest(),
-              "src_commit": _git_commit(), "host": host,
-              "refit_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+def fit_cases(cube: Path, workers: int):
+    """Yields (case, weighting, values, edges) for the 12 fits of one cube (docstring, "Procedure")."""
     _init(str(cube))
     df = pd.read_parquet(cube)
     obs, std, n, iqr = (df[c].to_numpy() for c in ("mean_iof", "std_iof", "n_pixels", "iqr_iof"))
     weights = {"statistical": Weighting.statistical(n, std),
                "robust_binned": Weighting.robust_binned(n, iqr),
                "uniform": Weighting.uniform(len(obs))}
-    out = []
-    with ProcessPoolExecutor(max_workers=a.workers, initializer=_init,
+    with ProcessPoolExecutor(max_workers=workers, initializer=_init,
                              initargs=(str(cube),)) as pool:
         for case in CASES:
             fits = {w: multistart(pool, case, weights[w]) for w in WEIGHTINGS}
@@ -246,20 +223,50 @@ def cmd_fit(a) -> int:
                             budget_cv_total_pct=float(cv))
                 if wname == "floor":
                     vals["systematic_floor_iof"] = float(floor)
-                rows = compare(a.region, case, wname, vals, nb_rows[(case, wname)], common)
-                edges_nb = {p: nb_rows[(case, wname)].get(f"{p}_edge", "") for p in PARAMS}
-                for p, hit in r["edges"].items():
-                    rows.append(dict(common, region=a.region, case=case, weighting=wname,
-                                     quantity=f"{p}_edge", notebook_value=edges_nb.get(p, ""),
-                                     refit_value=str(hit), diff_refit_minus_notebook="",
-                                     notebook_sigma="", diff_over_sigma="",
-                                     print_resolution="",
-                                     flag="" if edges_nb.get(p, "") in ("", str(hit))
-                                     else "edge differs"))
-                out.extend(rows)
-                print(f"region {a.region} {case} {wname}: "
-                      + ", ".join(f"{p}={r['fitted'][p]:.6f}" for p in PARAMS if p in r["fitted"])
-                      + f", chi2_nu={r['chi2_nu']:.6f}", flush=True)
+                yield case, wname, vals, r["edges"]
+
+
+def cmd_fit(a) -> int:
+    host = socket.gethostname()
+    if host.startswith("login"):
+        print(f"refusing to run on the login node ({host})", file=sys.stderr)
+        return 2
+    cube = Path(a.cube).resolve()
+    nb_rows = {}
+    with open(a.notebook_csv, newline="") as f:
+        for r in csv.DictReader(f):
+            if (r["geometry"] == "v3_grv221108" and r["shape"] == "icq0256"
+                    and r["dark_cut"] == "nocut"
+                    and r["notebook"].endswith(f"hapke_region_{a.region}.ipynb")):
+                nb_rows[(r["case"], r["weighting"])] = r
+    if len(nb_rows) != 12:
+        print(f"expected 12 notebook rows for region {a.region}, found {len(nb_rows)}",
+              file=sys.stderr)
+        return 1
+    cubes = {Path(r["cube_path"]).name for r in nb_rows.values()}
+    if cubes != {cube.name}:
+        print(f"notebook rows are on {cubes}, not {cube.name}", file=sys.stderr)
+        return 1
+    common = {"cube": cube.name,
+              "cube_sha256": hashlib.sha256(cube.read_bytes()).hexdigest(),
+              "src_commit": _git_commit(), "host": host,
+              "refit_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    out = []
+    for case, wname, vals, edges in fit_cases(cube, a.workers):
+        rows = compare(a.region, case, wname, vals, nb_rows[(case, wname)], common)
+        edges_nb = {p: nb_rows[(case, wname)].get(f"{p}_edge", "") for p in PARAMS}
+        for p, hit in edges.items():
+            rows.append(dict(common, region=a.region, case=case, weighting=wname,
+                             quantity=f"{p}_edge", notebook_value=edges_nb.get(p, ""),
+                             refit_value=str(hit), diff_refit_minus_notebook="",
+                             notebook_sigma="", diff_over_sigma="",
+                             print_resolution="",
+                             flag="" if edges_nb.get(p, "") in ("", str(hit))
+                             else "edge differs"))
+        out.extend(rows)
+        print(f"region {a.region} {case} {wname}: "
+              + ", ".join(f"{p}={vals[p]:.6f}" for p in PARAMS if p in vals)
+              + f", chi2_nu={vals['chi2_nu']:.6f}", flush=True)
     with open(a.output, "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=FIELDS)
         w.writeheader()

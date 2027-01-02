@@ -90,7 +90,7 @@ def test_control_fails_when_a_notebook_value_is_missing_or_differs(tmp_path):
     val = {"w": "0.545006", "g": "-0.276429", "theta_bar": "24.880132", "w_err": "0.001720", "g_err": "0.001459",
            "theta_bar_err": "0.428000", "chi2_nu": "1.021446", "frms_pct": "", "budget_cv_total_pct": "3.229",
            "budget_nongeometric_leftover_pct": "2.31", "budget_geometry_explained_pct": "2.25"}
-    head = {"geometry": "v3_grv221108", "case": "case1", "dark_cut": "nocut", "weighting": "floor",
+    head = {"geometry": "v3_grv221108", "shape": "icq0256", "case": "case1", "dark_cut": "nocut", "weighting": "floor",
             "notebook": "notebooks/hapke_region_50.ipynb"}
     fit = {"weighting": "floor", "w": 0.545006, "g": -0.276429, "theta_bar": 24.880132, "w_err": 0.00172,
            "g_err": 0.001459, "theta_bar_err": 0.428, "chi2_nu": 1.021446, "frms_pct": 3.4,

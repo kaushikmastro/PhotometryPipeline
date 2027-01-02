@@ -33,16 +33,19 @@ When the same field is printed more than once for one (case, weighting), the las
 printed value wins and any disagreement is reported.
 
 The CSV is a log: new rows are appended, and a row whose key (notebook, case,
-weighting, dark_cut, geometry) is already present is skipped unless ``--replace`` is
+weighting, dark_cut, geometry, shape) is already present is skipped unless ``--replace`` is
 given. Every notebook fits each case under several weightings, so the weighting is part
 of the key. ``geometry`` is the geometry product the cube was built from, read from the
 cube file name (``_grv221108_v3_`` -> v3_grv221108, ``_v2_`` -> v2): the same notebook
 rerun on a regenerated cube gives new rows instead of being skipped as a duplicate. A
-notebook whose cube name says neither is not harvested. Rows logged before the column
-existed get it from their own cube name; nothing else in them changes. The Markdown
+notebook whose cube name says neither is not harvested. ``shape`` is the shape model
+(DSK) that geometry was traced with, from the cube file name as well (icq0256, icq0512,
+icq1024; gaskell_dsk256_110825 for v2), so the same notebook run on two meshes gives two
+rows. Rows logged before a column existed get it from their own cube name (also with
+``--label-only``, which harvests nothing); nothing else in them changes. The Markdown
 next to the CSV is regenerated from the whole log on every run: one section per
-geometry (v3 first, v2 marked superseded), parameters at a fit limit flagged, and a
-v2-vs-v3 table of the floor-weighted fits.
+geometry and shape (v3 first, v2 marked superseded), parameters at a fit limit flagged, and a
+v2-vs-v3 (icq0256) table of the floor-weighted fits.
 
 Usage (from the repo root, on a compute node):
     python scripts/analysis/extract_notebook_results.py \
@@ -63,10 +66,10 @@ from pathlib import Path
 
 import nbformat
 
-KEY = ("notebook", "case", "weighting", "dark_cut", "geometry")
+KEY = ("notebook", "case", "weighting", "dark_cut", "geometry", "shape")
 
 COLUMNS = [
-    "notebook", "case", "weighting", "dark_cut", "geometry",
+    "notebook", "case", "weighting", "dark_cut", "geometry", "shape",
     "region_i_max", "region_e_max", "cube",
     "n_images", "n_bins", "n_px",
     "fitted_parameters",
@@ -89,7 +92,7 @@ COLUMNS = [
 # Columns that say where a row came from, not what a fit gave. They are left out of
 # the "not printed" report.
 PROVENANCE = {
-    "notebook", "case", "weighting", "dark_cut", "geometry", "fitted_parameters",
+    "notebook", "case", "weighting", "dark_cut", "geometry", "shape", "fitted_parameters",
     "B0_fitted", "h_fitted", "notebook_sha256", "notebook_commit", "harvested_utc",
 }
 
@@ -149,6 +152,19 @@ def geometry_from_cube(name: str) -> str:
         if pattern.search(Path(name).name):
             return label
     return ""
+
+
+# Shape model (DSK) the geometry was traced with, also read from the cube's file name. The three
+# grv221108 meshes share the geometry label v3_grv221108; every v2 cube is on the 110825 DSK.
+SHAPE_FROM_CUBE = re.compile(r"_(icq\d{4}|gaskell_dsk256_110825)_")
+SHAPE_ORDER = {"icq0256": 0, "icq0512": 1, "icq1024": 2}  # Markdown order; anything else after
+DEFAULT_SHAPE = "icq0256"  # production mesh, the one compared with v2
+
+
+def shape_from_cube(name: str) -> str:
+    """'icq0256', 'icq0512', 'icq1024', 'gaskell_dsk256_110825', or '' if not exactly one."""
+    found = set(SHAPE_FROM_CUBE.findall(Path(name).name))
+    return found.pop() if len(found) == 1 else ""
 
 
 # --------------------------------------------------------------------------- parsing
@@ -434,6 +450,12 @@ def build_rows(paths: list[Path], dark_cut: str, cube_must_contain: str | None =
                             "geometry product it was built from (v2, v3_grv221108); "
                             "not harvested")
             continue
+        shape = shape_from_cube(cube)
+        if not shape:  # part of the key too
+            rejected.append(f"{label}: cube {cube!r} does not say which shape model it was "
+                            "traced with (icq0256, icq0512, icq1024, gaskell_dsk256_110825); "
+                            "not harvested")
+            continue
         if not h.rows:
             warnings.append(f"{label}: no fit results found in the saved outputs")
         for (case, weighting), vals in sorted(h.rows.items()):
@@ -441,8 +463,8 @@ def build_rows(paths: list[Path], dark_cut: str, cube_must_contain: str | None =
             row.update(h.common)
             row.update(vals)
             row.update(notebook=label, case=case, weighting=weighting, dark_cut=dark_cut,
-                       geometry=geometry, notebook_sha256=sha, notebook_commit=notebook_commit(path),
-                       harvested_utc=now)
+                       geometry=geometry, shape=shape, notebook_sha256=sha,
+                       notebook_commit=notebook_commit(path), harvested_utc=now)
             out.append(row)
     return out, warnings, rejected
 
@@ -490,6 +512,22 @@ def label_geometry(rows: list[dict]) -> tuple[int, list[str]]:
         else:
             problems.append(f"existing row {tuple(r.get(k, '') for k in KEY)}: cube "
                             f"{r.get('cube', '')!r} gives no geometry; left blank")
+    return labelled, problems
+
+
+def label_shape(rows: list[dict]) -> tuple[int, list[str]]:
+    """Fill a blank ``shape`` from the row's own cube name; only that field is touched."""
+    labelled, problems = 0, []
+    for r in rows:
+        if r.get("shape"):
+            continue
+        s = shape_from_cube(r.get("cube", ""))
+        if s:
+            r["shape"] = s
+            labelled += 1
+        else:
+            problems.append(f"existing row {tuple(r.get(k, '') for k in KEY)}: cube "
+                            f"{r.get('cube', '')!r} gives no shape; left blank")
     return labelled, problems
 
 
@@ -572,10 +610,12 @@ def _change(old: dict, new: dict, field: str) -> str:
 
 
 def old_vs_new(rows: list[dict], old: str = "v2", new: str = "v3_grv221108",
-               weighting: str = "floor") -> list[str]:
-    """One line per (region, case, dark cut) logged under both geometries."""
+               weighting: str = "floor", new_shape: str = DEFAULT_SHAPE) -> list[str]:
+    """One line per (region, case, dark cut) logged under both geometries; the new one on
+    ``new_shape`` only (rows of the finer meshes have the same region, case and dark cut)."""
     pick = lambda g: {(_region(r), r["case"], r["dark_cut"]): r  # noqa: E731
-                      for r in rows if r.get("geometry") == g and r["weighting"] == weighting}
+                      for r in rows if r.get("geometry") == g and r["weighting"] == weighting
+                      and (g != new or r.get("shape") == new_shape)}
     a, b = pick(old), pick(new)
     keys = sorted(set(a) & set(b))
     if not keys:
@@ -617,8 +657,9 @@ def write_markdown(path: Path, rows: list[dict], csv_name: str) -> None:
     ]
     rows = sorted(rows, key=lambda r: (r.get("dark_cut", ""), r.get("notebook", ""),
                                        r.get("case", ""), r.get("weighting", "")))
-    geoms = sorted({r.get("geometry", "") for r in rows},
-                   key=lambda g: (GEOMETRY_ORDER.get(g, len(GEOMETRY_ORDER)), g))
+    groups = sorted({(r.get("geometry", ""), r.get("shape", "")) for r in rows},
+                    key=lambda g: (GEOMETRY_ORDER.get(g[0], len(GEOMETRY_ORDER)), g[0],
+                                   SHAPE_ORDER.get(g[1], len(SHAPE_ORDER)), g[1]))
     limited = [r for r in rows if _limits(r)]
     text = [
         "# Hapke fit results by region",
@@ -633,7 +674,8 @@ def write_markdown(path: Path, rows: list[dict], csv_name: str) -> None:
         "",
         "Geometry = the product the golden cube was built from (from the cube file name):",
         "`v3_grv221108` is the current Survey geometry; `v2` is superseded (misregistered",
-        "by ~12 km, see CLAUDE.md \"Survey v3\") and kept for comparison only.",
+        "by ~12 km, see CLAUDE.md \"Survey v3\") and kept for comparison only. Shape = the DSK it",
+        "was traced with (also from the cube name): icq0256 is the production mesh.",
         "",
         "Cases (by the fitted parameters): case1 fits w, g, θ̄ with B0, h fixed; case2 also",
         "fits h; case3 fits all five (w, g, θ̄, B0, h), i.e. Li et al. (2013) disk-resolved Case 3",
@@ -645,17 +687,17 @@ def write_markdown(path: Path, rows: list[dict], csv_name: str) -> None:
         "B0 0-2, h 0.001-1); the notebooks' `bounds_case*` only draw the 100 start points",
         "of `run_multistart`, and starts outside the model bounds are clipped into them.",
         f"Rows with a parameter at a limit: {len(limited)}"
-        + (": " + "; ".join(f"{r.get('geometry', '')} {_region(r)} {r['case']} "
+        + (": " + "; ".join(f"{r.get('geometry', '')} {r.get('shape', '')} {_region(r)} {r['case']} "
                             f"{r['weighting']} ({_limits(r)})" for r in limited)
            if limited else "") + ".",
         "",
     ]
-    for g in geoms:
-        sub = [r for r in rows if r.get("geometry", "") == g]
+    for g, s in groups:
+        sub = [r for r in rows if (r.get("geometry", ""), r.get("shape", "")) == (g, s)]
         state = ("superseded, do not use" if g in SUPERSEDED_GEOMETRY
                  else "current" if g == "v3_grv221108" else "unlabelled")
         text += [
-            f"## Geometry {g or '(blank)'}: {state}",
+            f"## Geometry {g or '(blank)'}, shape {s or '(blank)'}: {state}",
             "",
             "### Fit parameters",
             "",
@@ -669,7 +711,7 @@ def write_markdown(path: Path, rows: list[dict], csv_name: str) -> None:
     comparison = old_vs_new(rows)
     if comparison:
         text += [
-            "## v2 vs v3_grv221108, floor weighting",
+            f"## v2 vs v3_grv221108 ({DEFAULT_SHAPE}), floor weighting",
             "",
             "Rows of the same region, case and dark cut under both geometries. The v2 rows",
             "come from earlier runs of the same notebook files (`notebook_commit`,",
@@ -701,8 +743,11 @@ def missing_report(rows: list[dict]) -> list[str]:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--notebooks", nargs="+", required=True, type=Path)
-    ap.add_argument("--dark-cut", required=True,
+    ap.add_argument("--notebooks", nargs="+", default=[], type=Path)
+    ap.add_argument("--label-only", action="store_true",
+                    help="harvest nothing: only fill blank geometry/shape labels of the "
+                         "rows already in --output and rewrite the Markdown")
+    ap.add_argument("--dark-cut",
                     help="label for the dark-pixel cut the cubes were built with, "
                          "e.g. cos0.0156 (iof > 0.0156*cos i)")
     ap.add_argument("--output", required=True, type=Path, help="CSV log (appended)")
@@ -716,6 +761,10 @@ def main(argv: list[str] | None = None) -> int:
                          "under this --dark-cut label; others are skipped, exit status 1")
     args = ap.parse_args(argv)
 
+    if args.label_only == bool(args.notebooks):
+        ap.error("give either --notebooks or --label-only")
+    if args.notebooks and not args.dark_cut:
+        ap.error("--notebooks needs --dark-cut")
     for p in args.notebooks:
         if not p.is_file():
             ap.error(f"notebook not found: {p}")
@@ -726,6 +775,11 @@ def main(argv: list[str] | None = None) -> int:
     warnings += problems
     if labelled:
         print(f"{args.output}: geometry labelled from the cube name on {labelled} existing "
+              "rows (no other value changed)")
+    labelled, problems = label_shape(existing)
+    warnings += problems
+    if labelled:
+        print(f"{args.output}: shape labelled from the cube name on {labelled} existing "
               "rows (no other value changed)")
     merged, added, skipped, replaced = merge(existing, new, args.replace)
     write_csv(args.output, merged, existing_cols)
